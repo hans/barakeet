@@ -1,9 +1,10 @@
 import numpy as np
 import pandas as pd
 import polars as pl
+import statsmodels.api as sm
+from scipy import stats
 
 from src.stimuli import WORD_PHASE_DF
-
 
 epoch_sfreq = 100
 epoch_tmin = -0.4
@@ -98,7 +99,7 @@ def prepare_early_acoustic_windows(
     # compare to pod
     early_acoustic_windows = pd.merge(
         early_acoustic_windows,
-        WORD_PHASE_DF.set_index("phase").loc["pod"][["word", "start"]].rename(columns={"start": "t_pod"}),
+        WORD_PHASE_DF.set_index("phase").loc["pod"][["word", "start"]].rename(columns={"start": "t_pod"}), # type: ignore
         left_on="word_end", right_on="word",
         how="left", validate="m:1"
     )
@@ -199,7 +200,7 @@ def prepare_late_acoustic_windows(
     # compare to pod
     late_acoustic_windows = pd.merge(
         late_acoustic_windows,
-        WORD_PHASE_DF.set_index("phase").loc["pod"][["word", "start"]].rename(columns={"start": "t_pod"}),
+        WORD_PHASE_DF.set_index("phase").loc["pod"][["word", "start"]].rename(columns={"start": "t_pod"}), # type: ignore
         left_on="word_end", right_on="word",
         how="left", validate="m:1"
     )
@@ -307,3 +308,74 @@ def prepare_lpp_tuning_df(lpp, early_acoustic_windows,
     )
 
     return lpp_tuning_df
+
+
+def partial_corr(x, y, z):
+    """
+    Compute the partial correlation between x and y, controlling for z.
+    """
+    x_resid = sm.OLS(x, sm.add_constant(z)).fit().resid
+    y_resid = sm.OLS(y, sm.add_constant(z)).fit().resid
+    return stats.pearsonr(x_resid, y_resid)
+
+
+def partial_corr_with_dummies(x, y, z, dummy_variable):
+    """
+    Compute partial correlation between x and y, controlling for continuous values z
+    and dummy-coded categorical variables.
+    """
+    assert len(x) == len(y) == len(dummy_variable), "All inputs must have the same length."
+    if z is not None:
+        assert len(z) == len(x), "All inputs must have the same length."
+    dummies = pd.get_dummies(dummy_variable.astype("category"), drop_first=True, dtype=float)
+    Z = np.column_stack([sm.add_constant(dummies.to_numpy())] + ([z] if z is not None else []))
+    x_resid = sm.OLS(x, Z).fit().resid
+    y_resid = sm.OLS(y, Z).fit().resid
+    return stats.pearsonr(x_resid, y_resid)
+
+
+def _resid(y, Z):
+    beta, *_ = np.linalg.lstsq(Z, y, rcond=None)
+    return y - Z @ beta
+
+
+def _resid_with_dummies(y, z, dummy_variable):
+    dummies = pd.get_dummies(dummy_variable.astype("category"), drop_first=True, dtype=float)
+    Z = np.column_stack([sm.add_constant(dummies.to_numpy())] + ([z] if z is not None else []))
+    return _resid(y, Z)
+
+
+def _unit(x):
+    x = x - x.mean()
+    n = np.linalg.norm(x)
+    return x / n if n > 0 else None
+
+
+def _partial_r(early, late, Z):
+    ex, lt = _unit(_resid(early, Z)), _unit(_resid(late, Z))
+    if ex is None or lt is None:
+        return np.nan
+    return float(np.clip(ex @ lt, -1.0, 1.0))
+
+
+def _partial_p(r, n, k):
+    df = n - k - 2
+    t = r * np.sqrt(df / (1 - r**2))
+    return 2 * stats.t.sf(np.abs(t), df)
+
+
+def _design(xs, cols, steps):
+    """Design matrix: constant + continuous controls + optional step dummies.
+
+    Step enters as dummies rather than a linear term because neither response
+    is expected to be linear in continuum step; a linear term underfits and
+    leaves residual stimulus-driven covariance behind.
+    """
+    parts = [np.ones((len(xs), 1))]
+    if cols:
+        parts.append(xs[cols].to_numpy(float))
+    if steps:
+        D = pd.get_dummies(xs["resampled"].astype("category"),
+                           drop_first=True, dtype=float)
+        parts.append(D.to_numpy())
+    return np.column_stack(parts)
