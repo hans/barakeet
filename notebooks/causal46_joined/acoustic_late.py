@@ -94,7 +94,6 @@ pod_df
 to_study = pd.merge(
     (
         epp
-        [epp.early_response_class.isin(("acoustic_only", "type2_aligned"))]
         [["subject", "electrode_idx", "phoneme_pair", "early_response_class"]]
     ),
     b4_per_cell,
@@ -964,7 +963,7 @@ sig_df = pd.merge(
 
 sig_df = pd.merge(
     sig_df,
-    to_study[["subject", "electrode_idx", "phoneme_pair", "word_end", "s_early_offset"]],
+    to_study[["subject", "electrode_idx", "phoneme_pair", "word_end", "early_response_class", "s_early_offset"]],
     on=site_keys,
     how="left"
 )
@@ -972,13 +971,17 @@ sig_df = pd.merge(
 # only retain examples with a detected early acoustic offset
 sig_df = sig_df[~sig_df.s_early_offset.isna()]
 
+# we are only actually investigating sites that have type1 or type2 responses.
+# so when we do FDR correction, restrict to just the results at these sites
+fdr_mask = sig_df.early_response_class.isin(["acoustic_only", "type2_aligned"])
+
 from statsmodels.stats.multitest import multipletests
 # FDR-correct both tests separately.
 for test in ["target", "transfer"]:
-    pvals = sig_df[f"p_value_{test}"].to_numpy()
+    pvals = sig_df.loc[fdr_mask, f"p_value_{test}"].to_numpy()
     reject, pvals_corrected, _, _ = multipletests(pvals, alpha=0.05, method="fdr_bh")
-    sig_df[f"p_value_{test}_fdr"] = pvals_corrected
-    sig_df[f"significant_{test}_fdr"] = reject
+    sig_df.loc[fdr_mask, f"p_value_{test}_fdr"] = pvals_corrected
+    sig_df.loc[fdr_mask, f"significant_{test}_fdr"] = reject
 
 sig_df.to_csv(Path(outdir) / "acoustic_late_summary.csv", index=False)
 
