@@ -1029,7 +1029,7 @@ sig_df.significant_transfer.sum(), sig_df.significant_transfer_fdr.sum()
 
 # %%
 coef_study_df = pd.merge(
-    sig_df.query("significant_target_fdr"),
+    sig_df.query("significant_target_fdr == True"),
     dec_coefs_df.drop(columns=["mean", "scale"]),
     on=site_keys
 )
