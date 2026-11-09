@@ -105,7 +105,7 @@ FIG_DIR.mkdir(parents=True, exist_ok=True)
 # %%
 matplotlib.rcParams.update(
     {
-        "figure.dpi": 300,
+        "figure.dpi": 100,  # DEV. 300 dpi for final
         "axes.linewidth": 0.5,
         "xtick.major.width": 0.5,
         "ytick.major.width": 0.5,
@@ -1631,56 +1631,56 @@ decoding_targets = pd.concat([
 decoding_targets
 
 # %%
-raise ValueError("don't rerun this lol")
-tg_results = []
+# raise ValueError("don't rerun this lol")
+# tg_results = []
 
-min_behav_minority_class = 4
+# min_behav_minority_class = 4
 
-for target in tqdm(decoding_targets.itertuples(), unit="target"):
-    subject = target.subject
-    elec = target.electrode_idx
-    phoneme_pair = target.phoneme_pair
-    ep = epochs_dict[subject]
-    md = ep.metadata
+# for target in tqdm(decoding_targets.itertuples(), unit="target"):
+#     subject = target.subject
+#     elec = target.electrode_idx
+#     phoneme_pair = target.phoneme_pair
+#     ep = epochs_dict[subject]
+#     md = ep.metadata
 
-    we_arr = md.word_end.to_numpy()
-    res_arr = md.resampled.to_numpy()
-    behav = md.behavior_dummy_forced.to_numpy()
+#     we_arr = md.word_end.to_numpy()
+#     res_arr = md.resampled.to_numpy()
+#     behav = md.behavior_dummy_forced.to_numpy()
 
-    for word_end in PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]:
-        we_mask = we_arr == word_end
-        tg_results.extend(run_iter(
-            subject=subject,
-            elec=elec,
-            phoneme_pair=phoneme_pair,
-            word_end=word_end,
-            md=md,
-            epoch_data=epoch_data[subject],
-            window_smin=window_smin,
-            window_size=window_size,
-            window_stride=window_stride,
-            min_behav_minority_class=min_behav_minority_class
-        ))
-
-# %%
-tg_results_df = []
-for res in tg_results:
-    row = {
-        k: res[k] for k in ["subject", "electrode_idx", "phoneme_pair", "word_end", "kind", "resampled"]
-    }
-    roc_auc_max = np.diag(res["tg"]).max()
-    row["roc_auc_max"] = roc_auc_max
-    tg_results_df.append(row)
-
-tg_results_df = pd.DataFrame(tg_results_df)
-tg_results_df.to_csv(Path(outdir) / "tg_results_df.csv")
+#     for word_end in PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]:
+#         we_mask = we_arr == word_end
+#         tg_results.extend(run_iter(
+#             subject=subject,
+#             elec=elec,
+#             phoneme_pair=phoneme_pair,
+#             word_end=word_end,
+#             md=md,
+#             epoch_data=epoch_data[subject],
+#             window_smin=window_smin,
+#             window_size=window_size,
+#             window_stride=window_stride,
+#             min_behav_minority_class=min_behav_minority_class
+#         ))
 
 # %%
-import pickle
-with open(Path(outdir) / "tg_results.pkl", "wb") as f:
-    pickle.dump({
-        "tg_results": tg_results
-    }, f)
+# tg_results_df = []
+# for res in tg_results:
+#     row = {
+#         k: res[k] for k in ["subject", "electrode_idx", "phoneme_pair", "word_end", "kind", "resampled"]
+#     }
+#     roc_auc_max = np.diag(res["tg"]).max()
+#     row["roc_auc_max"] = roc_auc_max
+#     tg_results_df.append(row)
+
+# tg_results_df = pd.DataFrame(tg_results_df)
+# tg_results_df.to_csv(Path(outdir) / "tg_results_df.csv")
+
+# %%
+# import pickle
+# with open(Path(outdir) / "tg_results.pkl", "wb") as f:
+#     pickle.dump({
+#         "tg_results": tg_results
+#     }, f)
 
 # %%
 import pickle
@@ -3375,6 +3375,7 @@ late_behav_gradient_search_df = pd.merge(
     late_behav_summary.query("sig_uncorrected").sort_values("p"),
     behav_diff_search,
     how="left",
+    suffixes=("_anchor", ""),
     on=["subject", "electrode_idx", "phoneme_pair",
         "roi", "phase", "kind",
         "word_end", "smin", "smax"]
@@ -3387,7 +3388,7 @@ KEYS = ["subject", "electrode_idx", "phoneme_pair", "word_end"]
 late_behav_gradient_search_df = (
     late_behav_gradient_search_df
     .groupby(KEYS)
-    .filter(lambda x: len(x) >= 2)
+    .filter(lambda x: len(x) >= 3)
 )
 
 # %%
@@ -3404,7 +3405,7 @@ site_groups_iter = list(late_behav_gradient_search_df.groupby(KEYS, sort=False))
 for i, ((subject, electrode_idx, phoneme_pair, word_end), rows) in enumerate(tqdm(site_groups_iter)):
     do_plot = i < N_PLOT
 
-    resampled_steps = rows["resampled_y"].unique().astype(int)
+    resampled_steps = rows["resampled"].unique().astype(int)
     qualifying = set(resampled_steps)
     smin, smax = rows.smin.iloc[0], rows.smax.iloc[0]
 
@@ -3417,7 +3418,7 @@ for i, ((subject, electrode_idx, phoneme_pair, word_end), rows) in enumerate(tqd
             phoneme_pair=phoneme_pair,
             word_end=word_end,
             epochs_dict=epochs_dict,
-            qualifying_steps=[rows.iloc[0].resampled_x],
+            qualifying_steps=[rows.iloc[0].resampled_anchor],
             resampled_cmap=resampled_cmap,
             plot_pod=True,
             plot_phonemes=True,
@@ -3504,11 +3505,31 @@ for row, ax_top, ax_bot in site_axes:
     inset_ax.patch.set_alpha(0.5)
 
     # highlight the top resampled row in the inset pointplot
-    resampled_x_value = (steps == row.resampled_x).nonzero()[0][0]
+    resampled_anchor_value = (steps == row.resampled_anchor).nonzero()[0][0]
     inset_ax.axvspan(
-        resampled_x_value - 0.5, resampled_x_value + 0.5, color="gray", alpha=0.3
+        resampled_anchor_value - 0.5, resampled_anchor_value + 0.5, color="gray", alpha=0.3
     )
 
+
+# %%
+late_behav_gradient_test_df = late_behav_gradient_search_df.copy()
+late_behav_gradient_test_df["distance_from_anchor"] = late_behav_gradient_test_df.resampled - late_behav_gradient_test_df.resampled_anchor
+late_behav_gradient_test_df["distance_from_anchor_abs"] = late_behav_gradient_test_df["distance_from_anchor"].abs()
+late_behav_gradient_test_df["cell"] = (
+    late_behav_gradient_test_df.subject.astype(str) + "_" +
+    late_behav_gradient_test_df.electrode_idx.astype(str) + "_" +
+    late_behav_gradient_test_df.phoneme_pair.astype(str) + "_" +
+    late_behav_gradient_test_df.word_end.astype(str)
+)
+
+# %%
+sns.lineplot(
+    data=late_behav_gradient_test_df,
+    x="distance_from_anchor_abs",
+    y="diff",
+    hue="cell",
+    legend=None
+)
 
 # %% [markdown]
 # ## Explo: late but not early
@@ -3521,7 +3542,7 @@ for row, ax_top, ax_bot in site_axes:
 # .query("sig_uncorrected_late and early_to_early_mean < 0.6 and n_minority_early >= 8")
 check_df = (
     behav_earlylate_decoding_df
-    .query("sig_uncorrected_late and n_minority_early >= 6")
+    .query("sig_uncorrected_late and n_minority_early >= 5")
     .sort_values("p_late")
 )
 check_df
@@ -3533,6 +3554,15 @@ stats.wilcoxon(check_df.late_to_early_mean, 0.5)
 stats.wilcoxon(check_df.late_to_early_mean, check_df.early_to_early_mean)
 
 # %%
+behav_variance = all_md.groupby(["subject", "word_end", "resampled"]).behavior_dummy_forced.value_counts().unstack().fillna(0)
+behav_variance = behav_variance.div(behav_variance.sum(axis=1), axis=0)
+behav_variance = behav_variance[0] * np.log(behav_variance[0] + 1e-10)
+behav_variance = behav_variance.rename("behav_variance")
+
+# %%
+check_df = pd.merge(check_df, behav_variance, left_on=["subject", "word_end", "resampled_early"], right_index=True)
+
+# %%
 # ax = sns.scatterplot(data=check_df,
 #     x="late_to_late_mean",
 #     y="late_to_early_mean")
@@ -3540,6 +3570,17 @@ stats.wilcoxon(check_df.late_to_early_mean, check_df.early_to_early_mean)
 # ax.axvline(0.5, color="gray", linestyle="--")
 
 # %%
+# examples 1: early performs very poorly and late transfers well
+plot_exs1_df = check_df.query("early_to_early_mean < 0.55 and late_to_early_mean > 0.7").sort_values("late_to_early_mean", ascending=False).head(10)
+plot_exs1_df
+
+# %%
+# examples 2: early performs well; late transfers below chance (==> change of code to reflect early performing well)
+plot_exs2_df = check_df.query("early_to_early_mean > 0.7 and late_to_early_mean < 0.55").sort_values("late_to_early_mean", ascending=False).head(10)
+plot_exs2_df
+
+# %%
+f, ax = plt.subplots(figsize=(6, 6))
 ax = sns.scatterplot(data=check_df,
     x="early_to_early_mean",
     y="late_to_early_mean")
@@ -3562,24 +3603,40 @@ ax.yaxis.set_major_formatter(PercentFormatter(1))
 ax.set_xlabel("Early -> early generalization")
 ax.xaxis.set_major_formatter(PercentFormatter(1))
 
-# %%
-g = sns.jointplot(data=check_df,
-    x="early_to_early_mean",
-    y="late_to_early_mean",
-    height=5)
-g.ax_marg_x.axvline(0.5, color="gray", linestyle="--")
-g.ax_marg_y.axhline(0.5, color="gray", linestyle="--")
-g.ax_joint.axhline(0.5, color="gray", linestyle="--")
-g.ax_joint.axvline(0.5, color="gray", linestyle="--")
-g.ax_joint.axline((0, 0), slope=1, color="gray", linestyle="--")
-g.set_axis_labels("Early -> early generalization", "Late -> early generalization")
-# ax.axhline(0.5, color="gray", linestyle="--")
-# ax.axvline(0.5, color="gray", linestyle="--")
+# outline exs1 and exs2
+ax.scatter(
+    plot_exs1_df["early_to_early_mean"],
+    plot_exs1_df["late_to_early_mean"],
+    facecolor="none",
+    edgecolor="red",
+    label="Exs1"
+)
+ax.scatter(
+    plot_exs2_df["early_to_early_mean"],
+    plot_exs2_df["late_to_early_mean"],
+    facecolor="none",
+    edgecolor="yellow",
+    label="Exs2"
+)
+
+sns.despine(ax=ax)
 
 # %%
-plot_df = check_df.head(5)
-print(plot_df[["early_to_early_mean", "late_to_late_mean"]])
-for _, row in plot_df.iterrows():
+# g = sns.jointplot(data=check_df,
+#     x="early_to_early_mean",
+#     y="late_to_early_mean",
+#     height=5)
+# g.ax_marg_x.axvline(0.5, color="gray", linestyle="--")
+# g.ax_marg_y.axhline(0.5, color="gray", linestyle="--")
+# g.ax_joint.axhline(0.5, color="gray", linestyle="--")
+# g.ax_joint.axvline(0.5, color="gray", linestyle="--")
+# g.ax_joint.axline((0, 0), slope=1, color="gray", linestyle="--")
+# g.set_axis_labels("Early -> early generalization", "Late -> early generalization")
+# # ax.axhline(0.5, color="gray", linestyle="--")
+# # ax.axvline(0.5, color="gray", linestyle="--")
+
+# %%
+for _, row in plot_exs1_df.iterrows():
     f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(4, 6))
     dummy_ax = f.add_subplot(111)
     dummy_ax.set_visible(False)
@@ -3600,3 +3657,225 @@ for _, row in plot_df.iterrows():
     for ax in [ax_top, ax_bot]:
         ax.axvspan(tmin_early, tmax_early, color=F_PHASE.colors["early"], alpha=0.3)
         ax.axvspan(tmin_late, tmax_late, color=F_PHASE.colors["late"], alpha=0.3)
+
+# %%
+for _, row in plot_exs2_df.iterrows():
+    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(4, 6))
+    dummy_ax = f.add_subplot(111)
+    dummy_ax.set_visible(False)
+    matched_n_star_plot_paper(
+        subject=row.subject,
+        electrode_idx=row.electrode_idx,
+        phoneme_pair=row.phoneme_pair,
+        word_end=row.word_end,
+        qualifying_steps=[row.resampled_late],
+        axs=(ax_top, ax_bot),
+        resampled_cmap=resampled_cmap,
+        **gallery_kwargs,
+    )
+
+    tmin_early, tmax_early = row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
+    tmin_late, tmax_late = row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
+
+    for ax in [ax_top, ax_bot]:
+        ax.axvspan(tmin_early, tmax_early, color=F_PHASE.colors["early"], alpha=0.3)
+        ax.axvspan(tmin_late, tmax_late, color=F_PHASE.colors["late"], alpha=0.3)
+
+# %%
+plot_both_rows = check_df.query("subject == 'EC243' and electrode_idx == 102")
+if len(plot_both_rows) == 2:
+    f, axs = plt.subplots(2, 2, figsize=(8, 6))
+    ref_row = plot_both_rows.iloc[0]
+    if plot_both_rows.resampled_early.nunique() > 1:
+        print("WARNING resampled not matched between word-ends -- interpret with caution")
+
+    for i, word_end in enumerate(plot_both_rows.word_end.unique()):
+        ax_top, ax_bot = axs[:, i]
+        matched_n_star_plot_paper(
+            subject=ref_row.subject,
+            electrode_idx=ref_row.electrode_idx,
+            phoneme_pair=ref_row.phoneme_pair,
+            word_end=word_end,
+            qualifying_steps=[ref_row.resampled_late],
+            axs=(ax_top, ax_bot),
+            resampled_cmap=resampled_cmap,
+            **gallery_kwargs,
+        )
+
+        tmin_early, tmax_early = ref_row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
+        tmin_late, tmax_late = ref_row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
+
+        for ax in [ax_top, ax_bot]:
+            ax.axvspan(tmin_early, tmax_early, color=F_PHASE.colors["early"], alpha=0.3)
+            ax.axvspan(tmin_late, tmax_late, color=F_PHASE.colors["late"], alpha=0.3)
+
+    print(plot_both_rows[["word_end", "resampled_early", "early_to_early_mean", "late_to_early_mean"]])
+
+# %% [markdown]
+# ### Early--late trial correlation
+#
+# TODO this is a good first draft but we can get many more control electrodes if we don't draw from `behav_earlylate_decoding_df`. That's already filtered to have the relevant balance of trials across behavioral reports. If we're just looking for a control population that doesn't show a behavioral effect or doesn't clearly show a behavioral effect, we can get a lot more by zooming out. anyway we have the relevant outcome pretty clearly as-is, but it could be made stronger
+
+# %%
+sample_size_clause = "n_minority_early >= 4"
+perc_df = (
+    behav_earlylate_decoding_df
+    .query(f"sig_uncorrected_late and {sample_size_clause}")
+    .assign(site_type="perceptual")
+)
+    
+# control: clearly no late perceptual effect, same subjects/pairs as the perceptual sites
+ctrl_df = (
+    behav_earlylate_decoding_df
+    .query(f"not sig_uncorrected_late and p_late > 0.2 and {sample_size_clause}")
+    .merge(perc_df[["subject", "phoneme_pair"]].drop_duplicates(), on=["subject", "phoneme_pair"])
+    .assign(site_type="control")
+)
+
+# don't let an electrode serve as its own control
+perc_elecs = perc_df[["subject", "electrode_idx"]].drop_duplicates()
+ctrl_df = (
+    ctrl_df.merge(perc_elecs, on=["subject", "electrode_idx"], how="left", indicator=True)
+    .query("_merge == 'left_only'")
+    .drop(columns="_merge")
+)
+
+corr_check_df = pd.concat([perc_df, ctrl_df], ignore_index=True).sort_values("p_late")
+print(corr_check_df.site_type.value_counts())
+
+# %%
+BEHAV = "behavior_dummy_forced"
+STEP_COL = "resampled_late"
+SITE_KEYS = ["subject", "electrode_idx", "site_type", "phoneme_pair", "word_end"]
+
+trial_rows = []
+
+for _, row in tqdm(corr_check_df.iterrows(), total=len(corr_check_df)):
+    data_i = epoch_data[row.subject]
+    md_i = epochs_dict[row.subject].metadata
+
+    mask = ((md_i.word_end == row.word_end) & (md_i.resampled == row[STEP_COL])).to_numpy()
+    if not mask.any():
+        continue
+
+    x = data_i[mask, int(row.electrode_idx)]          # trials x time
+
+    es, ee = int(row.smin_early), int(row.smax_early)
+    ls, le = int(row.smin_late), int(row.smax_late)
+
+    trial_rows.append(pd.DataFrame({
+        "subject": row.subject,
+        "electrode_idx": row.electrode_idx,
+        "site_type": row.site_type,
+        "phoneme_pair": row.phoneme_pair,
+        "word_end": row.word_end,
+        "resampled": row[STEP_COL],
+        "epoch_idx": md_i.index[mask],
+        BEHAV: md_i.loc[mask, BEHAV].to_numpy(),
+        "hga_early": x[:, es:ee + 1].mean(-1),
+        "hga_late": x[:, ls:le + 1].mean(-1),
+    }))
+
+trial_df = pd.concat(trial_rows, ignore_index=True)
+
+# drop outlier trials: |z| >= 3 within site, early or late
+for col in ["hga_early", "hga_late"]:
+    z = trial_df.groupby(SITE_KEYS)[col].transform(lambda v: (v - v.mean()) / v.std())
+    drop = z.abs() >= 3
+    print(f"Dropping {drop.sum()} trials with outlier {col}")
+    trial_df = trial_df[~drop]
+
+trial_df = trial_df.reset_index(drop=True)
+trial_df["lexical_evidence"] = (trial_df.word_end.str[0] != trial_df.phoneme_pair.str[0]).astype(int)
+
+# %%
+# filter to just those cells with effects at both word-ends, whose behavior shows clear ganong
+filt_trial_df = trial_df.groupby(["subject", "site_type", "electrode_idx", "phoneme_pair"]).filter(lambda xs: xs.word_end.nunique() == 2)
+filt_trial_df["supercell"] = filt_trial_df["subject"].astype(str) + "_" + filt_trial_df["phoneme_pair"].astype(str)
+print("Total cells: ", filt_trial_df.groupby(["subject", "site_type", "electrode_idx", "phoneme_pair"]).ngroups)
+
+# %%
+# # visual check: is there a ganong effect here?
+# filt_behav_df = pd.merge(
+#     all_md,
+#     filt_trial_df[["subject", "phoneme_pair"]].drop_duplicates(),
+#     on=["subject", "phoneme_pair"],
+#     how="inner"
+# )
+# filt_behav_df["supercell"] = filt_behav_df["subject"].astype(str) + "_" + filt_behav_df["phoneme_pair"].astype(str)
+# sns.catplot(data=filt_behav_df, x="resampled", y="behavior_dummy_forced",
+#             kind="point", hue="lexical_evidence", col="supercell", col_wrap=3)
+
+# %%
+rows = []
+for (subject, elec, site_type, pair, resampled), d in filt_trial_df.groupby(["subject", "electrode_idx", "site_type", "phoneme_pair", "resampled"]):
+    if d.word_end.nunique() != 2:
+        continue
+
+    report = d.behavior_dummy_forced
+    report_counts = report.value_counts()
+    if report_counts.max() - report_counts.min() < 2:
+        print(f"Skipping {subject}, {elec}, {pair}, {resampled} due to insufficient report count difference")
+        continue
+    majority = report.mode()[0]
+
+    # congruent ending: the one with the higher rate of the majority report
+    rate = d.groupby("word_end").behavior_dummy_forced.apply(lambda r: (r == majority).mean())
+    congruent_end = rate.idxmax()
+
+    for cond, dd in d.groupby(d.word_end == congruent_end):
+        r, p = stats.spearmanr(dd.hga_early, dd.hga_late)
+        rows.append(dict(subject=subject, electrode_idx=elec, site_type=site_type,
+                         phoneme_pair=pair,
+                         resampled=resampled, congruent=cond, n=len(dd), r=r, p=p))
+
+corr_df = pd.DataFrame(rows)
+corr_wide = corr_df.pivot_table(index=["subject", "electrode_idx", "site_type", "phoneme_pair", "resampled"],
+                                columns="congruent", values="r")
+corr_wide["diff"] = corr_wide[True] - corr_wide[False]   # option 2 predicts > 0
+
+n_wide = corr_df.pivot_table(index=["subject", "electrode_idx", "site_type", "phoneme_pair", "resampled"],
+                             columns="congruent", values="n")
+
+corr_wide["z_congruent"] = np.arctanh(corr_wide[True])
+corr_wide["z_incongruent"] = np.arctanh(corr_wide[False])
+# Spearman SE approximation (Fieller et al.): sqrt(1.06 / (n - 3))
+se = np.sqrt(1.06 / (n_wide[True] - 3) + 1.06 / (n_wide[False] - 3))
+
+corr_wide["z_diff"] = corr_wide["z_congruent"] - corr_wide["z_incongruent"]
+corr_wide["p_diff"] = 2 * stats.norm.sf(np.abs(corr_wide["z_diff"] / se))
+
+# %%
+corr_wide
+
+# %%
+ax = sns.scatterplot(data=corr_wide, x=True, y=False, hue="site_type")
+ax.axline((0, 0), slope=1, color="gray", ls="--")
+ax.set_xlim(0.0, 0.9)
+ax.set_ylim(0.0, 0.9)
+sns.despine(ax=ax)
+
+# %%
+corr_wide.groupby("site_type")[True].mean()
+
+# %%
+g = sns.catplot(data=corr_wide.reset_index(), x=True, hue="site_type",
+                kind="box", aspect=2.5, height=2)
+g.set_axis_labels("Early–late HGA correlation")
+
+stats.mannwhitneyu(corr_wide.xs("perceptual", level="site_type")[True],
+                   corr_wide.xs("control", level="site_type")[True])
+
+# %%
+g = sns.displot(data=corr_wide.reset_index(), x=True, hue="site_type",
+                kind="kde", fill=True, aspect=2.5, height=2)
+g.set_axis_labels("Early–late HGA correlation", "Density")
+
+stats.mannwhitneyu(corr_wide.xs("perceptual", level="site_type")[True],
+                   corr_wide.xs("control", level="site_type")[True])
+
+# %%
+corr_wide.groupby("site_type").apply(lambda xs: stats.wilcoxon(xs.z_congruent, xs.z_incongruent))
+
+# %%
+sns.displot(data=corr_wide, x="z_diff", hue="site_type", kind="kde")
