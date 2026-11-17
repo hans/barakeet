@@ -1,0 +1,731 @@
+import itertools
+from typing import Optional
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from matplotlib import gridspec
+from matplotlib.offsetbox import (
+    AnchoredOffsetbox,
+    DrawingArea,
+    HPacker,
+    TextArea,
+    VPacker,
+)
+from matplotlib.patches import Rectangle
+from scipy import stats
+from sklearn.cluster import KMeans
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
+from tqdm.auto import tqdm, trange
+
+from src._star_gallery import matched_n_star_plot_paper
+from src.models.sigmoid import (
+    SIGMOID_2P_BOUNDS,
+    SIGMOID_2P_P0_LIST,
+    LINEAR_2P_P0_LIST,
+    LINEAR_2P_BOUNDS,
+    fit_model,
+    sigmoid_model_2p,
+    linear_model_2p,
+)
+from src.stimuli import OFFSET_DICT, PHONEME_PAIR_TO_WORD_ENDS
+from src.viz_paper import EPP_COLOR, LPP_COLOR, resampled_cmap
+
+epoch_sfreq = 100
+epoch_tmin = -0.4
+
+
+def get_significance_stars(p):
+    if p < 0.001:
+        return "***"
+    elif p < 0.01:
+        return "**"
+    elif p < 0.05:
+        return "*"
+    else:
+        return "n.s."
+
+
+def _swatch(color, width=12, height=4, alpha=0.6):
+    """Small rectangle matching the highlight-bar style (facecolor, alpha, no edge)."""
+    da = DrawingArea(width, height, 0, 0)
+    da.add_artist(Rectangle((0, 0), width, height,
+                             facecolor=color, edgecolor="none", alpha=alpha))
+    return da
+
+def line(text, color="black"):
+    return TextArea(text, textprops=dict(color=color))
+
+def fancy_x(ax, parts, bbox_to_anchor=(0.5, -0.15)):
+    ax.set_xlabel("")
+    xbox = VPacker(pad=0, sep=1, align="center", children=parts)
+    ax.add_artist(AnchoredOffsetbox(
+        loc="upper center", child=xbox, frameon=False,
+        pad=0., borderpad=0.,
+        bbox_to_anchor=bbox_to_anchor,
+        bbox_transform=ax.transAxes))
+
+def fancy_y(ax, parts, vpacker_align="center", bbox_to_anchor=(-0.1, 0.5)):
+    ax.set_ylabel("")
+    ybox = VPacker(pad=0, sep=1, align=vpacker_align, children=parts)
+    ax.add_artist(AnchoredOffsetbox(
+        loc="center right", child=ybox, frameon=False,
+        pad=0., borderpad=0.,
+        bbox_to_anchor=bbox_to_anchor,
+        bbox_transform=ax.transAxes))
+
+def swatched_label(text, color):
+    return HPacker(pad=0, sep=3, align="center", children=[
+        _swatch(color),
+        line(text, color),
+    ])
+
+
+def plot_gallery(
+    plot_rows,
+    epochs_dict,
+    spans,                       # list of (smin_col, smax_col, color, panel)
+    qualifying,                  # int | list | column-name str | callable(row)->list
+    two_panel=True,
+    plot_n=12,
+    n_cols=3,
+    sort_by=None,                # column to sort_values() by first (e.g. "p", "max_p")
+    dedupe=("subject", "electrode_idx", "word_end"),
+    title=lambda row: f"{row.subject} {row.electrode_idx} {row.word_end}",
+    do_tqdm=False,
+    **starplot_kwargs,
+):
+    """Star-plot gallery of the top `plot_n` rows of `plot_rows`.
+
+    spans:  each (smin_col, smax_col, color, panel) shades [smin,smax] (in samples,
+            converted to time) on the given panel. panel is "top" or "bottom"; in
+            single-panel mode both map to the one real axis.
+    qualifying:  passed as `qualifying_steps`. int/list -> used verbatim; str -> row[str]
+            wrapped in a list; callable -> qualifying(row).
+    two_panel:  True draws top+bottom axes (perceptual); False draws one axis and
+            sends the star-plot's bottom panel to a shared throwaway axis (acoustic).
+    """
+    def resolve_qual(row):
+        if callable(qualifying):
+            return qualifying(row)
+        if isinstance(qualifying, str):
+            return [row[qualifying]]
+        if isinstance(qualifying, (list, tuple, np.ndarray)):
+            return list(qualifying)
+        return [qualifying]
+
+    def shade(ax, row, smin_col, smax_col, color):
+        tmin, tmax = row[[smin_col, smax_col]] / epoch_sfreq + epoch_tmin
+        ax.axvspan(tmin, tmax, facecolor=color, edgecolor="none", alpha=0.3)
+
+    rows = plot_rows
+    if sort_by is not None:
+        rows = rows.sort_values(sort_by)
+    if dedupe is not None:
+        rows = rows.drop_duplicates(subset=list(dedupe))
+
+    plot_n = min(plot_n, len(rows))
+    n_rows = (plot_n + n_cols - 1) // n_cols
+    if two_panel:
+        f = plt.figure(figsize=(n_cols * 4, n_rows * 5), constrained_layout=True)
+        outer = gridspec.GridSpec(n_rows, n_cols, figure=f, wspace=0.4, hspace=0.35)
+        dummy_ax = None
+    else:
+        f, axs = plt.subplots(n_rows, n_cols, figsize=(n_cols * 4, n_rows * 3))
+        axs = np.atleast_1d(axs).flatten()
+        dummy_ax = f.add_subplot(111)     # star-plot's bottom panel is drawn here, then hidden
+        dummy_ax.set_visible(False)
+
+    iter_ = zip(range(plot_n), rows.iterrows())
+    if do_tqdm:
+        iter_ = tqdm(iter_, total=plot_n)
+    for i, (_, row) in iter_:
+        if two_panel:
+            inner = outer[i // n_cols, i % n_cols].subgridspec(2, 1, height_ratios=[1, 1], hspace=0.05)
+            ax_top = f.add_subplot(inner[0])
+            ax_bottom = f.add_subplot(inner[1], sharex=ax_top)
+        else:
+            ax_top = axs[i]
+            ax_bottom = dummy_ax          # single real axis; bottom is the throwaway
+
+        qualifying_steps = [int(x) for x in resolve_qual(row)]
+
+        matched_n_star_plot_paper(
+            subject=row["subject"], electrode_idx=row["electrode_idx"],
+            phoneme_pair=row["phoneme_pair"], word_end=row["word_end"],
+            epochs_dict=epochs_dict,
+            qualifying_steps=qualifying_steps,
+            resampled_cmap=resampled_cmap,
+            axs=(ax_top, ax_bottom),
+            **starplot_kwargs,
+        )
+
+        ax_top.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_acoustic_we-{row.word_end}")
+        ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{row.word_end}_qs-{qualifying_steps}")
+
+        panels = {"top": ax_top, "bottom": ax_bottom if two_panel else ax_top}
+        for smin_col, smax_col, color, panel in spans:
+            shade(panels[panel], row, smin_col, smax_col, color)
+
+        ax_top.set_title(title(row), y=1.1)
+
+    return f
+
+
+def plot_both(rows, epochs_dict, qualifying_steps, spans,
+              two_panel=True,
+              axs=None, figsize=(6, 5), **plot_kwargs):
+    assert len(rows) == 2
+    assert rows.phoneme_pair.nunique() == 1
+    phoneme_pair = rows.iloc[0].phoneme_pair
+
+    def shade(ax, row, smin_col, smax_col, color):
+        tmin, tmax = row[[smin_col, smax_col]] / epoch_sfreq + epoch_tmin
+        ax.axvspan(tmin, tmax, facecolor=color, edgecolor=None, alpha=0.3)
+
+    if axs is None:
+        f, axs = plt.subplots(2, 2, figsize=figsize)
+    ax_we1_top = axs[0, 0]
+    ax_we1_bottom = axs[1, 0]
+    ax_we2_top = axs[0, 1]
+    ax_we2_bottom = axs[1, 1]
+
+    word_ends = PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]
+    rows = rows.set_index("word_end").loc[word_ends]
+    for (we, row), ax_top, ax_bottom in zip(rows.iterrows(), [ax_we1_top, ax_we2_top], [ax_we1_bottom, ax_we2_bottom]):
+        if isinstance(qualifying_steps, str):
+            qualifying_steps = [getattr(row, qualifying_steps)]
+        elif isinstance(qualifying_steps, int):
+            qualifying_steps = [qualifying_steps]
+        qualifying_steps = [int(x) for x in qualifying_steps]
+
+        matched_n_star_plot_paper(
+            subject=row.subject, electrode_idx=row.electrode_idx,
+            phoneme_pair=row.phoneme_pair,
+            word_end=we,
+            epochs_dict=epochs_dict,
+            qualifying_steps=qualifying_steps,
+            resampled_cmap=resampled_cmap,
+            axs=(ax_top, ax_bottom),
+            **plot_kwargs,
+        )
+
+        panels = {"top": ax_top, "bottom": ax_bottom}
+        for smin_col, smax_col, color, panel in spans:
+            shade(panels[panel], row, smin_col, smax_col, color)
+
+        ax_top.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_acoustic_we-{we}")
+        ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{we}_qs-{qualifying_steps}")
+
+    ax_we1_top.text(0.02, 1.1, f"{row.subject} {row.electrode_idx}",
+                    ha="left", va="bottom", transform=ax_we1_top.transAxes)
+    ax_we2_top.text(0.02, 1.1, f"{row.subject} {row.electrode_idx}",
+                    ha="left", va="bottom", transform=ax_we2_top.transAxes)
+
+
+def elec_window_feats(elec, mask, phoneme_pair,
+                      epoch_data: np.ndarray,
+                      window_smin, window_size, window_stride):
+    """(trials, windows, win_len) raw HGA samples per window, one electrode.
+    Half-open [smin, smax) windows with smax = smin + window_size, so win_len = window_size.
+    Returns (windows, feats) where windows is (n_win, 2) of [smin, smax] sample bounds."""
+    assert len(mask) == epoch_data.shape[0]
+
+    word_ends = PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]
+    smax_i = max(int(round((OFFSET_DICT[we] + 0.5 - epoch_tmin) * epoch_sfreq)) for we in word_ends)
+    smins = np.arange(window_smin, smax_i - window_size + 1, step=window_stride)
+    smaxes = smins + window_size
+
+    ts = epoch_data[mask][:, elec, :]            # (trials, time)
+    return np.concatenate([smins[:, None], smaxes[:, None]], axis=1), np.stack([ts[:, s:e] for s, e in zip(smins, smaxes)], axis=1)
+
+
+def _elec_window_means(epoch_data, elec, mask, phoneme_pair,
+                       window_smin, window_size, window_stride):
+    """Per-window mean HGA for `mask` trials at one electrode -> (n_masked, n_win)."""
+    windows, X = elec_window_feats(elec, mask, phoneme_pair, epoch_data,
+                                   window_smin=window_smin,
+                                   window_size=window_size,
+                                   window_stride=window_stride)
+    return windows, X.mean(axis=2)
+
+
+_ref_stats_cache = {}
+def _elec_ref_stats(subject, elec, phoneme_pair, metadata, epoch_data,
+                    window_smin, window_size, window_stride):
+    """Per-window mean/std over ALL of this electrode's trials in the pair (cached).
+    Stats depend on phoneme_pair (window grid + reference trials) and the window params,
+    so all of them are part of the cache key."""
+    key = (subject, elec, phoneme_pair, window_smin, window_size, window_stride)
+    if key not in _ref_stats_cache:
+        ref_mask = metadata.phoneme_pair.to_numpy() == phoneme_pair
+        _, w_ref = _elec_window_means(epoch_data, elec, ref_mask, phoneme_pair,
+                                      window_smin=window_smin,
+                                      window_size=window_size,
+                                      window_stride=window_stride)
+        # w_ref is (n_ref_trials, n_win); keep per-window stats
+        _ref_stats_cache[key] = (w_ref.mean(0), w_ref.std(0) + 1e-12)
+    return _ref_stats_cache[key]
+
+
+def _elec_outlier_flags(subject, elec, use_mask, phoneme_pair,
+                        metadata, epoch_data,
+                        window_smin, window_size, window_stride,
+                        z_thresh=5.0):
+    """Flag the `use_mask` trials whose per-window mean HGA is an outlier vs the electrode's
+    full-trial reference. Returns bool over the used trials, aligned to _elec_data's X order."""
+    mu, sd = _elec_ref_stats(subject, elec, phoneme_pair,
+                             metadata, epoch_data,
+                             window_smin=window_smin,
+                             window_size=window_size,
+                             window_stride=window_stride)
+    _, w_use = _elec_window_means(epoch_data, elec, use_mask, phoneme_pair,
+                                  window_smin=window_smin,
+                                  window_size=window_size,
+                                  window_stride=window_stride)
+    z = (w_use - mu) / sd
+    return (np.abs(z) >= z_thresh).any(axis=1)
+
+
+def _auc_vec(scores, y):
+    """Vectorized ROC-AUC (Mann-Whitney) along the last axis.
+    scores: (..., n_trials), y: (n_trials,) binary. Returns AUC with leading shape of scores."""
+    y = np.asarray(y).astype(bool)
+    n_pos, n_neg = int(y.sum()), int((~y).sum())
+    ranks = stats.rankdata(scores, axis=-1)                       # average ranks handle ties
+    pos_rank_sum = ranks[..., y].sum(axis=-1)
+    return (pos_rank_sum - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
+
+
+def tg_matrix(X, y, n_splits=3, seed=0, class_weight=None, C=1.0):
+    """X: (trials, windows, win_len), y: binary. (windows, windows) CV'd ROC-AUC; [i,j]=train i, test j."""
+    y = np.asarray(y)
+    n_win, win_len = X.shape[1], X.shape[2]
+    if min(np.bincount(y, minlength=2)) < n_splits:
+        return np.full((n_win, n_win), np.nan)
+
+    scores = np.full((n_win, n_win, len(y)), np.nan)             # [train i, test j, trial]
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    for tr, te in skf.split(X[:, 0, :], y):
+        W = np.empty((n_win, win_len)); B = np.empty(n_win)     # one decoder per train window
+        for i in range(n_win):
+            clf = LogisticRegression(max_iter=200, class_weight=class_weight, C=C).fit(X[tr, i], y[tr])
+            W[i], B[i] = clf.coef_[0], clf.intercept_[0]
+        # all train-decoders x all test-windows x test-trials, in one shot (decision scores, not proba)
+        scores[:, :, te] = np.einsum("ik,njk->ijn", W, X[te]) + B[:, None, None]
+
+    return _auc_vec(scores, y)
+
+
+
+
+# ----------------------------------------------------------------------------
+# Sigmoid fitting
+# ----------------------------------------------------------------------------
+def fit_sigmoid(df, x_col="resampled", y_col="hga_norm", clip_pct=(2.5, 97.5),
+                parameter_bounds=None):
+    """Fit 2p sigmoid + 2p linear baseline to one site. Returns a dict with NaNs on failure."""
+    if parameter_bounds is None:
+        parameter_bounds = SIGMOID_2P_BOUNDS
+
+    failed = {"sigmoid_x0": np.nan, "sigmoid_k": np.nan,
+              "sigmoid_r2": np.nan, "sigmoid_mse": np.nan, "k_at_bound": False,
+              "linear_x0": np.nan, "linear_slope": np.nan, "linear_mse": np.nan,
+              "delta_aic": np.nan, "n": 0}
+
+    x = df[x_col].to_numpy()
+    y = df[y_col].to_numpy()
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    if len(y) == 0:
+        return failed
+
+    y = np.clip(y, *np.percentile(y, clip_pct))
+    popt, rss_sig = fit_model(sigmoid_model_2p, x, y, SIGMOID_2P_P0_LIST, parameter_bounds)
+    if popt is None:
+        return failed
+    lin_popt, rss_lin = fit_model(linear_model_2p, x, y, LINEAR_2P_P0_LIST, LINEAR_2P_BOUNDS)
+
+    n = len(y)
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    k_lo = parameter_bounds[0][1]
+    out = {
+        "sigmoid_x0": popt[0],
+        "sigmoid_k": popt[1],
+        "sigmoid_r2": 1 - rss_sig / ss_tot if ss_tot > 0 else np.nan,
+        "sigmoid_mse": rss_sig / n,
+        "k_at_bound": bool(popt[1] <= k_lo * 1.01),
+        "n": n,
+    }
+    if lin_popt is None:
+        return {**failed, **out}
+    # equal param counts -> AIC penalties cancel; >0 favors sigmoid
+    eps = 1e-12
+    out.update({
+        "linear_x0": lin_popt[0],
+        "linear_slope": lin_popt[1],
+        "linear_mse": rss_lin / n,
+        "delta_aic": n * np.log((rss_lin + eps) / (rss_sig + eps)),
+    })
+    return out
+ 
+ 
+def fit_all_sites(normed_df,
+                  keys=("subject", "electrode_idx", "phoneme_pair", "word_end"),
+                  **kwargs):
+    rows = [
+        {**dict(zip(keys, group_key)), **fit_sigmoid(g, **kwargs)}
+        for group_key, g in normed_df.groupby(list(keys))
+    ]
+    return pd.DataFrame(rows)
+ 
+ 
+def plot_sigmoid_fit(ax, steps, x0, k, color="crimson", show_x0=True):
+    """Overlay the fitted sigmoid on an axis whose x is categorical (positions 0..n-1).
+ 
+    `steps` are the data-unit step values in category order. Interpolating
+    positions is valid because steps are evenly spaced.
+    """
+    steps = np.asarray(steps)
+    positions = np.arange(len(steps))
+ 
+    xs = np.linspace(steps.min(), steps.max(), 200)
+    ax.plot(np.interp(xs, steps, positions), sigmoid_model_2p(xs, x0, k),
+            color=color, lw=1.5, zorder=10)
+    if show_x0:
+        ax.axvline(np.interp(x0, steps, positions),
+                   color=color, ls=":", lw=0.8, zorder=9)
+ 
+ 
+# ----------------------------------------------------------------------------
+# Normalization
+# ----------------------------------------------------------------------------
+def norm_by_endpoints(df, keys=("subject", "electrode_idx", "phoneme_pair", "word_end"),
+                      endpoint_separation_floor=0.1, verbose=True):
+    """Min-max normalize `hga_raw` per site using the step-1 / step-6 endpoint means.
+ 
+    The lower endpoint maps to 0 and the higher to 1. `hga_polarity` is +1 if
+    step 6 is natively higher, -1 otherwise (curve flipped so normalized values
+    always rise 1 -> 6). Sites where |mean1 - mean6| < floor * pooled endpoint
+    std are dropped, since a tiny denominator amplifies noise.
+    """
+    keys = list(keys)
+    ends = df[df["resampled"].isin([1, 6])]
+    means = (
+        ends.groupby(keys + ["resampled"])["hga_raw"].mean()
+        .unstack("resampled")
+        .rename(columns={1: "mean1", 6: "mean6"})
+    )
+    stats = means.join(ends.groupby(keys)["hga_raw"].std().rename("std")).reset_index()
+ 
+    keep = (stats.mean1 - stats.mean6).abs() > endpoint_separation_floor * stats["std"]
+    if verbose:
+        print(f"endpoint filter: {len(stats)} -> {keep.sum()} sites "
+              f"(dropped {(~keep).sum()} below separation floor)")
+    stats = stats[keep].copy()
+ 
+    stats["hga_polarity"] = np.where(stats.mean6 > stats.mean1, 1, -1)
+    stats["hga_low"] = stats[["mean1", "mean6"]].min(axis=1)
+    stats["hga_high"] = stats[["mean1", "mean6"]].max(axis=1)
+ 
+    # inner merge: dropped sites disappear instead of becoming NaN rows
+    out = df.merge(stats[keys + ["hga_polarity", "hga_low", "hga_high"]],
+                   on=keys, how="inner")
+    scaled = (out.hga_raw - out.hga_low) / (out.hga_high - out.hga_low)
+    out["hga_norm"] = np.where(out.hga_polarity < 0, 1 - scaled, scaled)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Extraction
+# ---------------------------------------------------------------------------
+
+TRANSFER_DIRECTIONS = ("early_to_late", "late_to_early")
+ 
+def early_late_gap_masks(tg_windows, site_row):
+    """Boolean masks over TG windows for the early, late, and single-sample gap regions."""
+    early_mask = ((tg_windows[:, 0] >= site_row.smin_early)
+                  & (tg_windows[:, 1] <= site_row.smax_early))
+    late_mask = ((tg_windows[:, 0] >= site_row.smin_late)
+                 & (tg_windows[:, 1] <= site_row.smax_late))
+    assert early_mask.sum() >= 1
+    assert late_mask.sum() >= 1
+    assert not (early_mask & late_mask).any()
+ 
+    # keep only the middle sample of the gap, so a wide gap region isn't
+    # compared against narrow early/late regions
+    gap_mask = np.zeros_like(late_mask)
+    gap_mask[early_mask.nonzero()[0][-1]:] = True
+    gap_mask[late_mask.nonzero()[0][0]:] = False
+    gap_idxs = gap_mask.nonzero()[0]
+    gap_mask[:] = False
+    if len(gap_idxs):
+        gap_mask[gap_idxs[len(gap_idxs) // 2]] = True
+ 
+    return {"early": early_mask, "late": late_mask, "gap": gap_mask}
+ 
+ 
+def summarize_early_late_transfer(tg_mat, tg_windows, site_row, key_cols):
+    """
+    Transfer stats for every (source -> target) region pair plus both
+    trajectories, for one site. Returns a flat dict.
+    """
+    region_masks = early_late_gap_masks(tg_windows, site_row)
+    summary = {col: site_row[col] for col in key_cols}
+ 
+    for (src_name, src_mask), (tgt_name, tgt_mask) in itertools.product(
+            region_masks.items(), repeat=2):
+        if not (src_mask.any() and tgt_mask.any()):
+            continue
+        auc_vals = tg_mat[np.ix_(src_mask, tgt_mask)]
+        prefix = f"{src_name}_to_{tgt_name}"
+        summary[f"{prefix}_mean"] = auc_vals.mean()
+        summary[f"{prefix}_std"] = auc_vals.std()
+        summary[f"{prefix}_count"] = auc_vals.size
+        summary[f"{prefix}_min"] = auc_vals.min()
+        summary[f"{prefix}_max"] = auc_vals.max()
+ 
+    span_start = region_masks["early"].nonzero()[0][0]
+    span_end = region_masks["late"].nonzero()[0][-1]
+    test_span = slice(span_start, span_end + 1)
+    for direction in TRANSFER_DIRECTIONS:
+        train_mask = region_masks["early" if direction == "early_to_late" else "late"]
+        summary[f"{direction}_traj"] = tg_mat[train_mask, test_span].mean(axis=0)
+ 
+    summary["early_span_len"] = int(region_masks["early"].sum())
+    summary["late_span_len"] = int(region_masks["late"].sum())
+    return summary
+ 
+ 
+def build_early_late_transfer_df(sites_df, get_tg, key_cols):
+    """
+    sites_df : candidate sites (needs smin/smax_early, smin/smax_late, and key_cols)
+    get_tg   : callable(site_row) -> {"tg": matrix, "windows": array}; raise KeyError if missing
+    key_cols : columns identifying a site/condition, used to merge back onto sites_df
+    """
+    summaries, n_missing = [], 0
+    for _, site_row in sites_df.iterrows():
+        try:
+            tg_result = get_tg(site_row)
+        except KeyError:
+            n_missing += 1
+            continue
+        summaries.append(summarize_early_late_transfer(
+            tg_result["tg"], tg_result["windows"], site_row, key_cols))
+    print(f"build_early_late_transfer_df: {n_missing} sites missing TG results")
+    return pd.merge(pd.DataFrame(summaries), sites_df, on=key_cols)
+ 
+ 
+# ---------------------------------------------------------------------------
+# Warping / clustering
+# ---------------------------------------------------------------------------
+ 
+def _normalize_transfer_traj(traj, site_row, direction, method):
+    if method is None:
+        return traj
+    if method == "max":
+        return traj / traj.max()
+    if method == "source":
+        # chance-centered, relative to performance at the decoder's own training window
+        if direction == "early_to_late":
+            train_val = traj[:site_row.early_span_len].mean()
+        else:
+            train_val = traj[-site_row.late_span_len:].mean()
+        ret = (traj - 0.5) / (train_val - 0.5)
+        return ret
+    raise ValueError(f"unknown normalization: {method}")
+ 
+
+SOURCE_SELF_COL = {"early_to_late": "early_to_early_mean",
+                   "late_to_early": "late_to_late_mean"}
+
+def select_transfer_sites(transfer_df, direction, alpha=None, min_source_auc=0.6):
+    sites_df = transfer_df
+    if alpha is not None:
+        sites_df = sites_df.query(f"p_early < {alpha} and p_late < {alpha}")
+    n_before = len(sites_df)
+    sites_df = sites_df[sites_df[SOURCE_SELF_COL[direction]] > min_source_auc]
+    print(f"{direction}: {n_before - len(sites_df)} of {n_before} sites dropped "
+          f"(source self-AUC <= {min_source_auc})")
+    return sites_df.reset_index(drop=True)
+
+ 
+def warp_transfer_trajectories(transfer_df, direction, normalize="max"):
+    """Resample each trajectory onto a shared [0, 1] grid. Returns (warp_x, traj_matrix)."""
+    traj_col = f"{direction}_traj"
+    n_mesh = transfer_df[traj_col].str.len().max()
+    warp_x = np.linspace(0, 1, n_mesh)
+ 
+    warped = []
+    for _, site_row in transfer_df.iterrows():
+        traj = site_row[traj_col]
+        traj_x = np.arange(traj.size) / (traj.size - 1)
+        traj_y = _normalize_transfer_traj(traj, site_row, direction, normalize)
+        warped.append(np.interp(warp_x, traj_x, traj_y))
+    return warp_x, np.array(warped)
+ 
+
+def kmeans_silhouette_sweep(feature_matrix, k_range=range(2, 9), random_state=0,
+                            ax=None, title=None):
+    """
+    Fit k-means for each k and score it by mean silhouette and inertia.
+    Returns (sweep_df, best_k), where best_k maximizes silhouette. Plots if ax is
+    given or ax="new".
+    """
+    from sklearn.metrics import silhouette_score
+ 
+    n_rows = len(feature_matrix)
+    sweep_records = []
+    for k in k_range:
+        if not 2 <= k < n_rows:
+            continue
+        kmeans_k = KMeans(n_clusters=k, random_state=random_state,
+                          n_init="auto").fit(feature_matrix)
+        sweep_records.append({
+            "k": k,
+            "silhouette": silhouette_score(feature_matrix, kmeans_k.labels_),
+            "inertia": kmeans_k.inertia_,
+        })
+    sweep_df = pd.DataFrame(sweep_records)
+    best_k = int(sweep_df.loc[sweep_df.silhouette.idxmax(), "k"])
+ 
+    if ax is not None:
+        if isinstance(ax, str) and ax == "new":
+            _, ax = plt.subplots(figsize=(4, 3))
+        ax.plot(sweep_df.k, sweep_df.silhouette, marker="o", color="k")
+        ax.axvline(best_k, color="r", linestyle="--")
+        ax.set_xlabel("k")
+        ax.set_ylabel("silhouette", color="k")
+        inertia_ax = ax.twinx()
+        inertia_ax.plot(sweep_df.k, sweep_df.inertia, marker=".", color="gray", alpha=0.6)
+        inertia_ax.set_ylabel("inertia", color="gray")
+        ax.set_title(title or f"best k = {best_k}")
+    return sweep_df, best_k
+
+ 
+def kmeans_centroid_exemplars(rows_df, feature_matrix, kmeans, n_per_cluster=1):
+    """
+    For each cluster, the n_per_cluster member rows closest to the centroid
+    (fewer if the cluster is smaller). Adds "cluster", "cluster_n", "exemplar_rank".
+    """
+    exemplars = []
+    for cluster_id in range(kmeans.n_clusters):
+        member_idxs = np.flatnonzero(kmeans.labels_ == cluster_id)
+        dists = np.linalg.norm(
+            feature_matrix[member_idxs] - kmeans.cluster_centers_[cluster_id], axis=1)
+        for rank, member_idx in enumerate(member_idxs[np.argsort(dists)][:n_per_cluster]):
+            exemplar = rows_df.iloc[member_idx].copy()
+            exemplar["cluster"] = cluster_id
+            exemplar["cluster_n"] = len(member_idxs)
+            exemplar["exemplar_rank"] = rank
+            exemplars.append(exemplar)
+    return exemplars
+ 
+ 
+# ---------------------------------------------------------------------------
+# Plotting
+# ---------------------------------------------------------------------------
+ 
+def _panel_grid(n_panels, n_cols, panel_w, panel_h, **subplot_kw):
+    n_rows = int(np.ceil(n_panels / n_cols))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(panel_w * n_cols, panel_h * n_rows),
+                            squeeze=False, **subplot_kw)
+    for ax in axs.flat[n_panels:]:
+        ax.set_visible(False)
+    return fig, axs
+ 
+ 
+def plot_transfer_trajectory_clusters(warp_x, traj_matrix, cluster_labels, direction,
+                                      title=None, n_cols=3):
+    n_clusters = int(cluster_labels.max()) + 1
+    fig, axs = _panel_grid(n_clusters, n_cols, 4, 3, sharey=True, sharex=True)
+    train_x = 0 if direction == "early_to_late" else 1
+    for ax, cluster_id in zip(axs.flat, range(n_clusters)):
+        members = traj_matrix[cluster_labels == cluster_id]
+        for traj in members:
+            ax.plot(warp_x, traj, alpha=0.6)
+        ax.plot(warp_x, members.mean(axis=0), color="black", linewidth=2)
+        ax.set_title(f"Cluster {cluster_id} ({len(members)})")
+        ax.axvline(0, color="y", linestyle="--")
+        ax.axvline(1, color="b", linestyle="--")
+        ax.plot([train_x], [ax.get_ylim()[1]], marker="v", color="k", clip_on=False)
+        sns.despine(ax=ax)
+    fig.suptitle(title or direction.replace("_", " → "))
+    return fig
+ 
+ 
+def plot_transfer_exemplar_tgs(exemplars, plot_tg_fn, direction, epoch_sfreq, epoch_tmin,
+                               n_cols=3):
+    """
+    plot_tg_fn : callable(site_row, ax), hiding the acoustic/behav signature difference
+    """
+    def samples_to_sec(site_row, cols):
+        return site_row[cols].astype(float) / epoch_sfreq + epoch_tmin
+ 
+    fig, axs = _panel_grid(len(exemplars), n_cols, 5, 5)
+    for ax, site_row in zip(axs.flat, exemplars):
+        plot_tg_fn(site_row, ax)
+ 
+        t_early = samples_to_sec(site_row, ["smin_early", "smax_early"])
+        t_late = samples_to_sec(site_row, ["smin_late", "smax_late"])
+        if direction == "early_to_late":
+            (t_train, c_train), (t_other, c_other) = (t_early, "yellow"), (t_late, "blue")
+        else:
+            (t_train, c_train), (t_other, c_other) = (t_late, "blue"), (t_early, "yellow")
+ 
+        # rows = training windows: emphasize the training window
+        ax.axhspan(*t_train, color=c_train, alpha=0.35)
+        ax.axhspan(*t_other, color=c_other, alpha=0.15)
+        # columns covered by the trajectory
+        ax.axvspan(t_early.iloc[0], t_late.iloc[1], color="gray", alpha=0.08)
+ 
+        ax.text(0.5, 1.15, f"Cluster {site_row['cluster']} ({site_row['cluster_n']})",
+                transform=ax.transAxes, ha="center")
+    fig.subplots_adjust(hspace=0.4)
+    return fig
+ 
+ 
+# ---------------------------------------------------------------------------
+# One-call wrapper
+# ---------------------------------------------------------------------------
+ 
+def cluster_transfer_trajectories(transfer_df, direction, n_clusters, plot_tg_fn,
+                                  epoch_sfreq, epoch_tmin, alpha=None, normalize="max",
+                                  title=None, random_state=0, k_range=range(2, 9)):
+    """
+    Filter (optional), warp, k-means cluster, and plot transfer trajectories.
+
+    n_clusters : int, or "auto" to pick k by max silhouette over k_range.
+                 The sweep is always run and plotted, so a fixed k can be checked against it.
+ 
+    Returns dict: sites_df (with "cluster" column), warp_x, traj_matrix,
+    kmeans, exemplars, figs.
+    """
+    assert direction in TRANSFER_DIRECTIONS, direction
+    sites_df = select_transfer_sites(transfer_df, direction, alpha=alpha)
+ 
+    warp_x, traj_matrix = warp_transfer_trajectories(sites_df, direction, normalize)
+
+    sweep_fig, sweep_ax = plt.subplots(figsize=(4, 3))
+    silhouette_sweep_df, best_k = kmeans_silhouette_sweep(
+        traj_matrix, k_range, random_state, ax=sweep_ax)
+    if n_clusters == "auto":
+        n_clusters = best_k
+    sweep_ax.set_title(f"{title or direction}\nbest k = {best_k}, using k = {n_clusters}")
+    sweep_ax.axvline(n_clusters, color="b", linestyle=":")
+ 
+    kmeans = KMeans(n_clusters=n_clusters, random_state=random_state,
+                    n_init="auto").fit(traj_matrix)
+    sites_df = sites_df.assign(cluster=kmeans.labels_)
+ 
+    exemplars = kmeans_centroid_exemplars(sites_df, traj_matrix, kmeans)
+    figs = {
+        "trajectories": plot_transfer_trajectory_clusters(
+            warp_x, traj_matrix, kmeans.labels_, direction, title),
+        "exemplar_tgs": plot_transfer_exemplar_tgs(
+            exemplars, plot_tg_fn, direction, epoch_sfreq, epoch_tmin),
+    }
+    return dict(sites_df=sites_df, warp_x=warp_x, traj_matrix=traj_matrix,
+                kmeans=kmeans, exemplars=exemplars, figs=figs)
