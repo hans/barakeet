@@ -83,6 +83,37 @@ SIGMOID_2P_BOUNDS = ([0.5, 0.05], [6.5, 3.0])
 
 
 # ---------------------------------------------------------------------------
+# 2-parameter linear baseline (for normalized neurometric data)
+# ---------------------------------------------------------------------------
+
+def linear_model_2p(x, x0, slope):
+    """Line parameterized to match the sigmoid: f(x) = 0.5 + slope * (x - x0).
+
+    Same parameter count as ``sigmoid_model_2p`` and f(x0) = 0.5, so x0 is
+    directly comparable to the sigmoid PSE. A perfect endpoint-normalized
+    ramp (0 at step 1, 1 at step 6) is x0=3.5, slope=0.2.
+
+    Parameters
+    ----------
+    x : array-like
+        Stimulus values (e.g., morph steps 1-6).
+    x0 : float
+        Point where the line crosses 0.5.
+    slope : float
+        Change in normalized response per step.
+    """
+    return 0.5 + slope * (np.asarray(x, dtype=float) - x0)
+
+
+LINEAR_2P_P0_LIST = [
+    [3.5, 0.2],
+    [3.5, 0.05],
+]
+# Slope >= 0 mirrors the sigmoid's k > 0 (monotonic increasing only).
+LINEAR_2P_BOUNDS = ([0.5, 0.0], [6.5, 2.0])
+
+
+# ---------------------------------------------------------------------------
 # Shared utilities
 # ---------------------------------------------------------------------------
 
@@ -125,33 +156,94 @@ def fit_sigmoid(x, y):
         Keys: ``params`` (x0, k), ``x0``, ``k``, ``rss``, ``r2``,
         ``effectively_linear`` (bool). Returns None if fitting fails.
     """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-
-    # Verify data is normalized to endpoint means
-    y_at_1 = y[x == 1]
-    y_at_6 = y[x == 6]
-    if len(y_at_1) > 0 and len(y_at_6) > 0:
-        mean_at_1 = float(np.mean(y_at_1))
-        mean_at_6 = float(np.mean(y_at_6))
-        assert abs(mean_at_1) < 0.3, (
-            f"fit_sigmoid expects normalized data (step-1 mean near 0), got {mean_at_1:.3f}"
-        )
-        assert abs(mean_at_6 - 1.0) < 0.3, (
-            f"fit_sigmoid expects normalized data (step-6 mean near 1), got {mean_at_6:.3f}"
-        )
+    x, y = _check_normalized(x, y, "fit_sigmoid")
 
     popt, rss = fit_model(sigmoid_model_2p, x, y, SIGMOID_2P_P0_LIST, SIGMOID_2P_BOUNDS)
     if popt is None:
         return None
-    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
-    r2 = 1.0 - rss / ss_tot if ss_tot > 0 else 0.0
     x0, k = popt
     return {
         "params": popt,
         "x0": x0,
         "k": k,
         "rss": rss,
-        "r2": r2,
+        "r2": _r2(y, rss),
         "effectively_linear": k > EFFECTIVELY_LINEAR_K,
     }
+
+
+def fit_linear(x, y):
+    """Fit 2-parameter linear baseline to normalized neurometric data.
+
+    Same input contract as ``fit_sigmoid``.
+
+    Returns
+    -------
+    dict or None
+        Keys: ``params`` (x0, slope), ``x0``, ``slope``, ``rss``, ``r2``.
+        Returns None if fitting fails.
+    """
+    x, y = _check_normalized(x, y, "fit_linear")
+
+    popt, rss = fit_model(linear_model_2p, x, y, LINEAR_2P_P0_LIST, LINEAR_2P_BOUNDS)
+    if popt is None:
+        return None
+    x0, slope = popt
+    return {
+        "params": popt,
+        "x0": x0,
+        "slope": slope,
+        "rss": rss,
+        "r2": _r2(y, rss),
+    }
+
+
+def compare_sigmoid_linear(x, y):
+    """Fit both models and compare.
+
+    Both models have 2 parameters, so AIC/BIC penalties cancel and
+    delta_aic = n * log(rss_linear / rss_sigmoid). Positive values favor
+    the sigmoid; |delta_aic| > ~2 is the conventional "meaningful" cutoff.
+
+    Returns
+    -------
+    dict or None
+        Keys: ``sigmoid``, ``linear`` (each the fit dict), ``delta_aic``,
+        ``prefers_sigmoid`` (bool). Returns None if either fit fails.
+    """
+    sig = fit_sigmoid(x, y)
+    lin = fit_linear(x, y)
+    if sig is None or lin is None:
+        return None
+    n = len(np.asarray(y))
+    eps = 1e-12
+    delta_aic = n * np.log((lin["rss"] + eps) / (sig["rss"] + eps))
+    return {
+        "sigmoid": sig,
+        "linear": lin,
+        "delta_aic": float(delta_aic),
+        "prefers_sigmoid": bool(delta_aic > 0),
+    }
+
+
+def _r2(y, rss):
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    return 1.0 - rss / ss_tot if ss_tot > 0 else 0.0
+
+
+def _check_normalized(x, y, caller):
+    """Assert endpoint means are near 0 (step 1) and 1 (step 6)."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    y_at_1 = y[x == 1]
+    y_at_6 = y[x == 6]
+    if len(y_at_1) > 0 and len(y_at_6) > 0:
+        mean_at_1 = float(np.mean(y_at_1))
+        mean_at_6 = float(np.mean(y_at_6))
+        assert abs(mean_at_1) < 0.3, (
+            f"{caller} expects normalized data (step-1 mean near 0), got {mean_at_1:.3f}"
+        )
+        assert abs(mean_at_6 - 1.0) < 0.3, (
+            f"{caller} expects normalized data (step-6 mean near 1), got {mean_at_6:.3f}"
+        )
+    return x, y
