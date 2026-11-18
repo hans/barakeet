@@ -23,10 +23,10 @@ from tqdm.auto import tqdm, trange
 from src._star_gallery import matched_n_star_plot_paper
 from src.models.sigmoid import (
     SIGMOID_2P_BOUNDS,
-    SIGMOID_2P_P0_LIST,
-    LINEAR_2P_P0_LIST,
     LINEAR_2P_BOUNDS,
+    LINEAR_2P_P0_LIST,
     fit_model,
+    grid_p0,
     sigmoid_model_2p,
     linear_model_2p,
 )
@@ -342,8 +342,13 @@ def fit_sigmoid(df, x_col="resampled", y_col="hga_norm", clip_pct=(2.5, 97.5),
     if len(y) == 0:
         return failed
 
+    x0_grid = np.linspace(parameter_bounds[0][0], parameter_bounds[1][0], 21)
+    k_grid = np.geomspace(parameter_bounds[0][1], parameter_bounds[1][1], 20)   # log-spaced: k matters multiplicatively
+
     y = np.clip(y, *np.percentile(y, clip_pct))
-    popt, rss_sig = fit_model(sigmoid_model_2p, x, y, SIGMOID_2P_P0_LIST, parameter_bounds)
+    p0 = grid_p0(sigmoid_model_2p, x, y, x0_grid=x0_grid, k_grid=k_grid)
+    popt, rss_sig = fit_model(sigmoid_model_2p, x, y, [p0], parameter_bounds)
+
     if popt is None:
         return failed
     lin_popt, rss_lin = fit_model(linear_model_2p, x, y, LINEAR_2P_P0_LIST, LINEAR_2P_BOUNDS)
@@ -357,6 +362,7 @@ def fit_sigmoid(df, x_col="resampled", y_col="hga_norm", clip_pct=(2.5, 97.5),
         "sigmoid_r2": 1 - rss_sig / ss_tot if ss_tot > 0 else np.nan,
         "sigmoid_mse": rss_sig / n,
         "k_at_bound": bool(popt[1] <= k_lo * 1.01),
+        "x0_at_bound": bool(popt[0] <= parameter_bounds[0][0] * 1.01) or bool(popt[0] >= parameter_bounds[1][0] * 0.99),
         "n": n,
     }
     if lin_popt is None:
@@ -369,6 +375,10 @@ def fit_sigmoid(df, x_col="resampled", y_col="hga_norm", clip_pct=(2.5, 97.5),
         "linear_mse": rss_lin / n,
         "delta_aic": n * np.log((rss_lin + eps) / (rss_sig + eps)),
     })
+    # flat (1 param) vs each 2-param model; AIC = n*log(rss/n) + 2p
+    out["daic_sig_vs_flat"] = n * np.log((ss_tot + eps) / (rss_sig + eps)) - 2
+    out["daic_lin_vs_flat"] = n * np.log((ss_tot + eps) / (rss_lin + eps)) - 2
+
     return out
  
  
@@ -403,39 +413,233 @@ def plot_sigmoid_fit(ax, steps, x0, k, color="crimson", show_x0=True):
 # Normalization
 # ----------------------------------------------------------------------------
 def norm_by_endpoints(df, keys=("subject", "electrode_idx", "phoneme_pair", "word_end"),
-                      endpoint_separation_floor=0.1, verbose=True):
-    """Min-max normalize `hga_raw` per site using the step-1 / step-6 endpoint means.
- 
-    The lower endpoint maps to 0 and the higher to 1. `hga_polarity` is +1 if
-    step 6 is natively higher, -1 otherwise (curve flipped so normalized values
-    always rise 1 -> 6). Sites where |mean1 - mean6| < floor * pooled endpoint
-    std are dropped, since a tiny denominator amplifies noise.
+                      endpoint_separation_floor=0.1, folds=(0, 1), seed=0, verbose=True):
+    """Split-half endpoint normalization, so normalization and fitting don't share trials.
+
+    Endpoint trials (steps 1 and 6) are randomly split in half within each
+    site x step. For each fold f:
+      - normalization stats (mean1, mean6, std) come from endpoint half f
+      - the returned fitting data is ALL middle-step trials plus the OTHER
+        endpoint half, min-max scaled with those stats.
+
+    Fit endpoints therefore land near (not exactly at) 0 and 1, which is the
+    point: they're held-out data.
+
+    Returns the concatenation of the requested folds with a ``norm_fold``
+    column. Middle-step trials appear once per fold, so fit per
+    (keys + norm_fold) and AVERAGE (not sum) fold results.
+
+    Sites where |mean1 - mean6| < floor * std in a fold's normalization half
+    are dropped from that fold.
     """
     keys = list(keys)
-    ends = df[df["resampled"].isin([1, 6])]
-    means = (
-        ends.groupby(keys + ["resampled"])["hga_raw"].mean()
-        .unstack("resampled")
-        .rename(columns={1: "mean1", 6: "mean6"})
+    rng = np.random.default_rng(seed)
+
+    df = df.copy()
+    is_end = df["resampled"].isin([1, 6]).to_numpy()
+    df["_rank"] = rng.permutation(len(df))
+    df["_half"] = -1
+    # alternate halves over a random ordering -> balanced halves per site x step
+    df.loc[is_end, "_half"] = (
+        df[is_end].groupby(keys + ["resampled"])["_rank"]
+        .rank(method="first").astype(int) % 2
     )
-    stats = means.join(ends.groupby(keys)["hga_raw"].std().rename("std")).reset_index()
- 
-    keep = (stats.mean1 - stats.mean6).abs() > endpoint_separation_floor * stats["std"]
-    if verbose:
-        print(f"endpoint filter: {len(stats)} -> {keep.sum()} sites "
-              f"(dropped {(~keep).sum()} below separation floor)")
-    stats = stats[keep].copy()
- 
-    stats["hga_polarity"] = np.where(stats.mean6 > stats.mean1, 1, -1)
-    stats["hga_low"] = stats[["mean1", "mean6"]].min(axis=1)
-    stats["hga_high"] = stats[["mean1", "mean6"]].max(axis=1)
- 
-    # inner merge: dropped sites disappear instead of becoming NaN rows
-    out = df.merge(stats[keys + ["hga_polarity", "hga_low", "hga_high"]],
-                   on=keys, how="inner")
-    scaled = (out.hga_raw - out.hga_low) / (out.hga_high - out.hga_low)
-    out["hga_norm"] = np.where(out.hga_polarity < 0, 1 - scaled, scaled)
-    return out
+
+    out_folds = []
+    for f in folds:
+        norm_trials = df[is_end & (df["_half"] == f).to_numpy()]
+        fit_trials = df[~is_end | (df["_half"] != f).to_numpy()]
+
+        means = (
+            norm_trials.groupby(keys + ["resampled"])["hga_raw"].mean()
+            .unstack("resampled")
+            .rename(columns={1: "mean1", 6: "mean6"})
+        )
+        stats = means.join(norm_trials.groupby(keys)["hga_raw"].std().rename("std")).reset_index()
+
+        keep = (stats.mean1 - stats.mean6).abs() > endpoint_separation_floor * stats["std"]
+        if verbose:
+            print(f"fold {f} endpoint filter: {len(stats)} -> {keep.sum()} sites "
+                  f"(dropped {(~keep).sum()} below separation floor)")
+        stats = stats[keep].copy()
+
+        stats["hga_polarity"] = np.where(stats.mean6 > stats.mean1, 1, -1)
+        stats["hga_low"] = stats[["mean1", "mean6"]].min(axis=1)
+        stats["hga_high"] = stats[["mean1", "mean6"]].max(axis=1)
+
+        out = fit_trials.merge(stats[keys + ["hga_polarity", "hga_low", "hga_high"]],
+                               on=keys, how="inner")
+        scaled = (out.hga_raw - out.hga_low) / (out.hga_high - out.hga_low)
+        out["hga_norm"] = np.where(out.hga_polarity < 0, 1 - scaled, scaled)
+        out["norm_fold"] = f
+        out_folds.append(out)
+
+    return pd.concat(out_folds, ignore_index=True).drop(columns=["_rank", "_half"])
+
+
+# ----------------------------------------------------------------------------
+# Window analysis: extract -> split-half normalize -> fit -> classify -> plot
+# Paste into _r. Assumes these already live in _r (or are imported there):
+#   norm_by_endpoints, fit_all_sites, plot_sigmoid_fit, linear_model_2p
+# ----------------------------------------------------------------------------
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from tqdm.auto import tqdm
+
+SITE_KEYS = ["subject", "electrode_idx", "phoneme_pair", "word_end"]
+
+
+def extract_site_hga(row, epoch_data, epochs_dict):
+    """Per-trial window-mean HGA for one site, all morph steps.
+
+    `row` needs subject, electrode_idx, phoneme_pair, word_end, smin, smax;
+    p and sig_uncorrected are carried along if present.
+    """
+    data_i = epoch_data[row.subject]
+    md_i = epochs_dict[row.subject].metadata
+
+    parts = []
+    for resampled in md_i.resampled.unique():
+        mask = ((md_i.word_end == row.word_end) & (md_i.resampled == resampled)).to_numpy()
+        hga = data_i[mask, row.electrode_idx, row.smin:row.smax].mean(-1)
+        parts.append(pd.DataFrame({"resampled": int(resampled), "hga_raw": hga}))
+
+    extra = {c: getattr(row, c) for c in ("p", "sig_uncorrected") if hasattr(row, c)}
+    return pd.concat(parts, ignore_index=True).assign(
+        subject=row.subject, electrode_idx=row.electrode_idx,
+        phoneme_pair=row.phoneme_pair, word_end=row.word_end,
+        smin=row.smin, smax=row.smax, **extra,
+    )
+
+
+def classify_site(r, thr=2.0, interior=(1.5, 5.5)):
+    """Label a (fold-averaged) fit row: flat / no_interior_transition /
+    categorical / graded / ambiguous."""
+    if not np.isfinite(r.sigmoid_x0):
+        return "failed"
+    if max(r.daic_sig_vs_flat, r.daic_lin_vs_flat) < thr:
+        return "flat"
+    if not (interior[0] <= r.sigmoid_x0 <= interior[1]):
+        return "no_interior_transition"
+    if r.delta_aic > thr:
+        return "categorical"
+    if r.delta_aic < -thr:
+        return "graded"
+    return "ambiguous"
+
+
+def fit_window(hga_df, keys=SITE_KEYS, parameter_bounds=None, require_both_folds=True,
+               classify_kwargs=None, **norm_kwargs):
+    """Split-half normalize, fit sigmoid + linear per fold, average folds, classify.
+
+    Returns (normed_df, fold_fits, fit_df). fit_df has one row per site.
+    """
+    keys = list(keys)
+    normed_df = norm_by_endpoints(hga_df, keys=keys, **norm_kwargs)
+    fold_fits = fit_all_sites(normed_df, keys=keys + ["norm_fold"],
+                              parameter_bounds=parameter_bounds)
+    if require_both_folds:
+        fold_fits = fold_fits.groupby(keys).filter(lambda g: g.norm_fold.nunique() == 2)
+    # mean, not sum: middle-step trials are shared across folds
+    fit_df = (fold_fits.groupby(keys).mean(numeric_only=True)
+              .drop(columns="norm_fold").reset_index())
+    fit_df["site_class"] = fit_df.apply(classify_site, axis=1, **(classify_kwargs or {}))
+    return normed_df, fold_fits, fit_df
+
+
+def plot_step_timecourses(ax, row, epoch_data, epochs_dict, resampled_cmap,
+                          skip_steps=(1, 6)):
+    """Mean +/- SE HGA timecourse per morph step for one site."""
+    data_i = epoch_data[row.subject]
+    md_i = epochs_dict[row.subject].metadata
+    times_i = epochs_dict[row.subject].times
+    for resampled in md_i.resampled.unique():
+        if resampled in skip_steps:
+            continue
+        mask = ((md_i.word_end == row.word_end) & (md_i.resampled == resampled)).to_numpy()
+        d = data_i[mask, row.electrode_idx]
+        mean = d.mean(0)
+        se = d.std(0) / np.sqrt(d.shape[0])
+        color = resampled_cmap[resampled]
+        ax.plot(times_i, mean, color=color, lw=2)
+        ax.fill_between(times_i, mean - se, mean + se, color=color, alpha=0.3)
+
+
+def add_fit_inset(ax, site_df, fit, resampled_cmap, bounds=(0.6, 0.6, 0.35, 0.35)):
+    """Boxplot of normalized HGA per step with sigmoid (solid) + linear (dashed) fits."""
+    steps = np.sort(site_df["resampled"].unique())
+    inset_ax = ax.inset_axes(list(bounds))
+    sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
+                hue="resampled", palette=resampled_cmap, legend=False, fill=False,
+                showfliers=False, ax=inset_ax)
+    if np.isfinite(fit["sigmoid_x0"]):
+        plot_sigmoid_fit(inset_ax, steps, fit["sigmoid_x0"], fit["sigmoid_k"],
+                         color="gray", show_x0=False)
+    if np.isfinite(fit["linear_slope"]):
+        inset_ax.plot(np.arange(len(steps)),
+                      linear_model_2p(steps, fit["linear_x0"], fit["linear_slope"]),
+                      color="gray", ls="--", lw=1, zorder=10)
+        inset_ax.set_title(f"ΔAIC={fit['delta_aic']:.1f} ({fit['site_class']})",
+                           fontsize=6, pad=2)
+    sns.despine(ax=inset_ax)
+    inset_ax.set_ylabel(None)
+    inset_ax.set_xlabel(None)
+    inset_ax.tick_params(axis="y", left=False, labelleft=False)
+    inset_ax.tick_params(axis="x", labelsize=6)
+    inset_ax.patch.set_alpha(0.5)
+    return inset_ax
+
+
+def run_window_analysis(summary_df, epoch_data, epochs_dict, resampled_cmap, window_color,
+                        base_plot_fn=None, base_plot_kwargs=None, n_plot=10,
+                        keys=SITE_KEYS, parameter_bounds=None, **fit_kwargs):
+    """
+    Full graded-vs-categorical pipeline for one analysis window (e.g. early or late).
+
+    summary_df : one row per site with keys + smin, smax, p (sorted by p for plotting).
+    window_color : shading color for the analysis window on the timecourse plots.
+
+    Returns dict with hga_df, normed_df, fold_fits, fit_df, figs.
+    """
+    keys = list(keys)
+    to_fit = summary_df.sort_values("p").reset_index()
+
+    hga_df = pd.concat(
+        [extract_site_hga(row, epoch_data, epochs_dict)
+         for row in tqdm(to_fit.itertuples(), total=len(to_fit))],
+        ignore_index=True,
+    )
+    normed_df, fold_fits, fit_df = fit_window(
+        hga_df, keys=keys, parameter_bounds=parameter_bounds, **fit_kwargs)
+
+    # plots: one fold only, so middle-step trials aren't duplicated in the insets
+    site_groups = dict(tuple(normed_df.query("norm_fold == 0").groupby(keys)))
+    fits = fit_df.set_index(keys)
+    figs = []
+    for row in to_fit.head(n_plot).itertuples():
+        f, ax = plt.subplots(figsize=(3, 2))
+        dummy_ax = f.add_subplot(111)
+        dummy_ax.set_visible(False)
+        matched_n_star_plot_paper(subject=row.subject, electrode_idx=row.electrode_idx,
+                     phoneme_pair=row.phoneme_pair, word_end=row.word_end,
+                     axs=(ax, dummy_ax), **(base_plot_kwargs or {}))
+        plot_step_timecourses(ax, row, epoch_data, epochs_dict, resampled_cmap)
+
+        ep = epochs_dict[row.subject]
+        sfreq, t0 = ep.info["sfreq"], ep.times[0]
+        ax.axvspan(row.smin / sfreq + t0, row.smax / sfreq + t0,
+                   facecolor=window_color, edgecolor="none", alpha=0.3)
+        ax.set_title(f"{row.subject} {row.electrode_idx}", y=1.1)
+
+        key = tuple(getattr(row, k) for k in keys)
+        if key in site_groups and key in fits.index:  # else dropped by endpoint filter
+            add_fit_inset(ax, site_groups[key], fits.loc[key], resampled_cmap)
+        figs.append(f)
+
+    return {"hga_df": hga_df, "normed_df": normed_df, "fold_fits": fold_fits,
+            "fit_df": fit_df, "figs": figs}
 
 
 # ---------------------------------------------------------------------------

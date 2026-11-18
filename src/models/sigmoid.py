@@ -74,11 +74,14 @@ def sigmoid_model_2p(x, x0, k):
     return 1.0 / (1.0 + np.exp(-(x - x0) / k))
 
 
-SIGMOID_2P_P0_LIST = [
-    [3.5, 0.5],
-    [3.5, 1.5],
-]
 SIGMOID_2P_BOUNDS = ([0.5, 0.15], [6.5, 3.0])
+
+def grid_p0(func, x, y, x0_grid=None, k_grid=None):
+    X0, K = np.meshgrid(x0_grid, k_grid, indexing="ij")
+    pred = func(x[None, None, :], X0[..., None], K[..., None])
+    rss = ((y - pred) ** 2).sum(-1)
+    i, j = np.unravel_index(np.argmin(rss), rss.shape)
+    return [X0[i, j], K[i, j]]
 
 
 # ---------------------------------------------------------------------------
@@ -138,37 +141,37 @@ def fit_model(func, x, y, p0_list, bounds, maxfev=5000):
 EFFECTIVELY_LINEAR_K = 2.0
 
 
-def fit_sigmoid(x, y):
-    """Fit 2-parameter sigmoid to normalized neurometric data.
+# def fit_sigmoid(x, y):
+#     """Fit 2-parameter sigmoid to normalized neurometric data.
 
-    Input data must be normalized so that endpoint means are near 0 and 1.
-    An assertion checks this precondition.
+#     Input data must be normalized so that endpoint means are near 0 and 1.
+#     An assertion checks this precondition.
 
-    Parameters
-    ----------
-    x, y : array-like
-        Stimulus values and corresponding normalized responses.
+#     Parameters
+#     ----------
+#     x, y : array-like
+#         Stimulus values and corresponding normalized responses.
 
-    Returns
-    -------
-    dict or None
-        Keys: ``params`` (x0, k), ``x0``, ``k``, ``rss``, ``r2``,
-        ``effectively_linear`` (bool). Returns None if fitting fails.
-    """
-    x, y = _check_normalized(x, y, "fit_sigmoid")
+#     Returns
+#     -------
+#     dict or None
+#         Keys: ``params`` (x0, k), ``x0``, ``k``, ``rss``, ``r2``,
+#         ``effectively_linear`` (bool). Returns None if fitting fails.
+#     """
+#     x, y = _check_normalized(x, y, "fit_sigmoid")
 
-    popt, rss = fit_model(sigmoid_model_2p, x, y, SIGMOID_2P_P0_LIST, SIGMOID_2P_BOUNDS)
-    if popt is None:
-        return None
-    x0, k = popt
-    return {
-        "params": popt,
-        "x0": x0,
-        "k": k,
-        "rss": rss,
-        "r2": _r2(y, rss),
-        "effectively_linear": k > EFFECTIVELY_LINEAR_K,
-    }
+#     popt, rss = fit_model(sigmoid_model_2p, x, y, SIGMOID_2P_P0_LIST, SIGMOID_2P_BOUNDS)
+#     if popt is None:
+#         return None
+#     x0, k = popt
+#     return {
+#         "params": popt,
+#         "x0": x0,
+#         "k": k,
+#         "rss": rss,
+#         "r2": _r2(y, rss),
+#         "effectively_linear": k > EFFECTIVELY_LINEAR_K,
+#     }
 
 
 def fit_linear(x, y):
