@@ -32,20 +32,11 @@ import polars as pl
 import seaborn as sns
 import statsmodels.api as sm
 from matplotlib import pyplot as plt
-from matplotlib.offsetbox import (
-    AnchoredOffsetbox,
-    DrawingArea,
-    HPacker,
-    TextArea,
-    VPacker,
-)
-from matplotlib.patches import Rectangle
 from matplotlib.ticker import PercentFormatter
 from matplotlib.transforms import blended_transform_factory
 from matplotlib_venn import venn2, venn3
 from scipy import stats
 from statsmodels.formula import api as smf
-from statsmodels.stats.multitest import multipletests
 from tqdm.auto import tqdm, trange
 
 from src._star_gallery import matched_n_star_plot_paper
@@ -105,7 +96,7 @@ FIG_DIR.mkdir(parents=True, exist_ok=True)
 # %%
 matplotlib.rcParams.update(
     {
-        "figure.dpi": 100,  # DEV. 300 dpi for final
+        "figure.dpi": 300,
         "axes.linewidth": 0.5,
         "xtick.major.width": 0.5,
         "ytick.major.width": 0.5,
@@ -3263,109 +3254,238 @@ behav_earlylate_intersection.query("subject == 'EC278' and electrode_idx == 121"
 # ## Explo: gradient acoustic mismatch
 
 # %%
-N_PLOT = 10
+K_DEMO = [0.15, 0.3, 0.5, 0.75, 1.0, 1.5]
+steps = np.arange(1, 7)
+cmap = plt.get_cmap("viridis", len(K_DEMO))
 
-late_acoustic_hga_df = []
-site_axes = []  # (row, ax) for plotted sites only
-
-late_acoustic_to_fit = late_acoustic_summary.query("sig_uncorrected").sort_values("p").reset_index()
-for i, row in tqdm(enumerate(late_acoustic_to_fit.itertuples()), total=len(late_acoustic_to_fit)):
-    do_plot = i < N_PLOT
-
-    if do_plot:
-        f, ax = plt.subplots(figsize=(3, 2))
-        dummy_ax = f.add_subplot(111)
-        dummy_ax.set_visible(False)
-
-        matched_n_star_plot_paper(
-            subject=row.subject,
-            electrode_idx=row.electrode_idx,
-            phoneme_pair=row.phoneme_pair,
-            word_end=row.word_end,
-            epochs_dict=epochs_dict,
-            qualifying_steps=[3],
-            resampled_cmap=resampled_cmap,
-            plot_pod=True,
-            plot_phonemes=True,
-            axs=(ax, dummy_ax),
-            textgrid_dir="textgrids",
-        )
-        tmin = row.smin / epoch_sfreq + epoch_tmin
-        tmax = row.smax / epoch_sfreq + epoch_tmin
-        ax.axvspan(tmin, tmax, facecolor=F_PHASE.colors["late"], edgecolor="none", alpha=0.3)
-
-    # intermediate steps (data extraction for all sites; drawing only for plotted ones)
-    data_i = epoch_data[row.subject]
-    md_i = epochs_dict[row.subject].metadata
-    times_i = epochs_dict[row.subject].times
-
-    resampled_df = []
-    for resampled in md_i.resampled.unique():
-        mask = (md_i.word_end == row.word_end) & (md_i.resampled == resampled)
-        data_resampled = data_i[mask, row.electrode_idx]
-
-        resampled_df.append({
-            "resampled": resampled,
-            "hga_raw": data_resampled[:, row.smin:row.smax].mean(-1),
-        })
-
-        if do_plot and resampled not in [1, 6]:
-            mean = data_resampled.mean(0)
-            se = data_resampled.std(0) / np.sqrt(data_resampled.shape[0])
-            color = resampled_cmap[resampled]
-            ax.plot(times_i, mean, color=color, lw=2)
-            ax.fill_between(times_i, mean - se, mean + se, color=color, alpha=0.3)
-
-    resampled_df = pd.concat([pd.DataFrame(d) for d in resampled_df])
-    late_acoustic_hga_df.append(resampled_df.astype({"resampled": int}).assign(
-        subject=row.subject,
-        electrode_idx=row.electrode_idx,
-        phoneme_pair=row.phoneme_pair,
-        word_end=row.word_end,
-        smin=row.smin,
-        smax=row.smax,
-    ))
-    if do_plot:
-        site_axes.append((row, ax))
-
-late_acoustic_hga_df = pd.concat(late_acoustic_hga_df)
-
-# normalize + fit for ALL sites
-late_acoustic_hga_normed_df = _r.norm_by_endpoints(late_acoustic_hga_df)
-sigmoid_fit_df = _r.fit_all_sites(late_acoustic_hga_normed_df)
-
-# insets only for the plotted sites
-site_groups = dict(tuple(late_acoustic_hga_normed_df.groupby(["subject", "electrode_idx", "phoneme_pair", "word_end"])))
-fits = sigmoid_fit_df.set_index(["subject", "electrode_idx", "phoneme_pair", "word_end"])
-
-for row, ax in site_axes:
-    key = (row.subject, row.electrode_idx, row.phoneme_pair, row.word_end)
-    if key not in site_groups:  # dropped by the endpoint-separation filter
-        continue
-    site_df = site_groups[key]
-    fit = fits.loc[key]
-    steps = np.sort(site_df["resampled"].unique())
-
-    inset_ax = ax.inset_axes([0.6, 0.6, 0.35, 0.35])
-    sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
-                showfliers=False, ax=inset_ax)
-    if np.isfinite(fit["sigmoid_x0"]):
-        _r.plot_sigmoid_fit(inset_ax, steps, fit["sigmoid_x0"], fit["sigmoid_k"])
-    sns.despine(ax=inset_ax)
-    inset_ax.set_ylabel(None)
-    inset_ax.set_xlabel(None)
-    inset_ax.tick_params(axis="y", left=False, labelleft=False)
-    inset_ax.tick_params(axis="x", labelsize=6)
-    inset_ax.patch.set_alpha(0.5)
+f, ax = plt.subplots(figsize=(3.5, 2.5))
+for i, k in enumerate(K_DEMO):
+    _r.plot_sigmoid_fit(ax, steps, 3.5, k, color=cmap(i), show_x0=False)
+    ax.scatter(np.arange(6), _r.sigmoid_model_2p(steps, 3.5, k), color=cmap(i), s=10, zorder=11)
+ax.plot(np.arange(6), (steps - 1) / 5, "k--", lw=1, label="linear 0→1")
+ax.set_xticks(np.arange(6), steps)
+ax.set_xlabel("step"); ax.set_ylabel("hga_norm")
+sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(0, len(K_DEMO)))
+cb = f.colorbar(sm, ax=ax, ticks=np.arange(len(K_DEMO)) + 0.5); cb.set_ticklabels(K_DEMO); cb.set_label("k")
+sns.despine(ax=ax)
 
 # %%
-sns.displot(data=sigmoid_fit_df, x="sigmoid_r2", height=3, aspect=2)
+from src.models.sigmoid import SIGMOID_2P_BOUNDS, linear_model_2p
+base_kw = dict(epochs_dict=epochs_dict, qualifying_steps=[3], resampled_cmap=resampled_cmap,
+               plot_pod=True, plot_phonemes=True, textgrid_dir="textgrids")
+
+late_sigmoid_results = _r.run_window_analysis(
+    late_acoustic_summary, epoch_data, epochs_dict, resampled_cmap,
+    window_color=F_PHASE.colors["late"],
+    base_plot_kwargs=base_kw,
+    parameter_bounds=SIGMOID_2P_BOUNDS,
+)
 
 # %%
-sns.scatterplot(data=sigmoid_fit_df, x="sigmoid_k", y="sigmoid_r2")
+sigmoid_analysis_df = pd.merge(
+    late_sigmoid_results["fit_df"],
+    late_acoustic_summary.reset_index()[["subject", "electrode_idx", "phoneme_pair", "word_end", "p", "sig_uncorrected"]],
+    how="left")
+
+sigmoid_analysis_df[["site_class", "sig_uncorrected"]].value_counts().unstack()
 
 # %%
-sigmoid_fit_df.sort_values("sigmoid_r2", ascending=False)
+g = sns.displot(data=sigmoid_analysis_df, x="sigmoid_r2", stat="proportion", common_norm=False,
+                hue="sig_uncorrected", height=3, aspect=2)
+g.legend.set_title("Has late acoustic effect")
+
+# %%
+sns.scatterplot(data=sigmoid_analysis_df.query("sigmoid_r2 > 0"), x="sigmoid_k", y="sigmoid_r2",
+                hue="sig_uncorrected", alpha=0.3)
+
+# %%
+# one stat per electrode * result(sig or non-sig)
+sigmoid_late_acoustic_results = (
+    sigmoid_analysis_df
+    .groupby(["sig_uncorrected", "subject", "electrode_idx"])
+    .agg(sigmoid_r2=("sigmoid_r2", "max"))
+)
+
+g = sns.displot(data=sigmoid_late_acoustic_results.reset_index(),
+                x="sigmoid_r2", stat="proportion", common_norm=False,
+                hue="sig_uncorrected", height=2.5, aspect=2)
+g.legend.set_title("Has late acoustic effect")
+g.legend.set_bbox_to_anchor((0.65, 0.6))
+g.set_axis_labels("Sigmoid $R^2$", "Proportion")
+g.ax.xaxis.set_major_formatter(PercentFormatter(1., decimals=0))
+g.ax.yaxis.set_major_formatter(PercentFormatter(1., decimals=0))
+
+stats.mannwhitneyu(
+    np.maximum(0, sigmoid_late_acoustic_results.xs(True, level="sig_uncorrected")["sigmoid_r2"]),
+    np.maximum(0, sigmoid_late_acoustic_results.xs(False, level="sig_uncorrected")["sigmoid_r2"]),
+)
+
+# %% [markdown]
+# #### Compare with early sigmoid fit
+
+# %%
+base_kw = dict(epochs_dict=epochs_dict, qualifying_steps=[3], resampled_cmap=resampled_cmap,
+               plot_pod=True, plot_phonemes=True, textgrid_dir="textgrids")
+
+early_sigmoid_results = _r.run_window_analysis(
+    early_acoustic_summary, epoch_data, epochs_dict, resampled_cmap,
+    window_color=F_PHASE.colors["early"],
+    base_plot_kwargs=base_kw,
+    parameter_bounds=SIGMOID_2P_BOUNDS,
+)
+
+# %%
+both_sigmoid_df = pd.merge(
+    early_sigmoid_results["fit_df"],
+    late_sigmoid_results["fit_df"],
+    on=["subject", "electrode_idx", "phoneme_pair", "word_end"],
+    suffixes=("_early", "_late")
+)
+
+# bring back data from the summary rows
+both_sigmoid_df = pd.merge(
+    pd.merge(
+        early_acoustic_summary[["smin", "smax", "sig_uncorrected"]].rename(columns=lambda x: f"{x}_early"),
+        both_sigmoid_df,
+        on=["subject", "electrode_idx", "phoneme_pair", "word_end"],
+    ),
+    late_acoustic_summary[["smin", "smax", "sig_uncorrected"]].rename(columns=lambda x: f"{x}_late"),
+    on=["subject", "electrode_idx", "phoneme_pair", "word_end"],
+)
+
+# %%
+f, ax = plt.subplots(figsize=(4, 3))
+sns.regplot(
+    data=both_sigmoid_df.query("sig_uncorrected_early and sig_uncorrected_late"),
+    x="sigmoid_k_early", y="sigmoid_k_late", ax=ax)
+sns.despine(ax=ax)
+
+test_df = both_sigmoid_df.query("sig_uncorrected_early and sig_uncorrected_late")#.query("sigmoid_r2_early > 0.075 & sigmoid_r2_late > 0.075")
+print(stats.pearsonr(test_df["sigmoid_k_early"], test_df["sigmoid_k_late"]))
+
+plot_df = test_df.copy()
+plot_df["min_sigmoid_r2"] = plot_df[["sigmoid_r2_early", "sigmoid_r2_late"]].min(axis=1)
+plot_df = plot_df.sort_values("min_sigmoid_r2", ascending=False)
+plot_df = plot_df.head(5)
+
+# early_site_groups = dict(tuple(early_acoustic_hga_normed_df.groupby(["subject", "electrode_idx", "phoneme_pair", "word_end"])))
+# early_fits = early_sigmoid_fit_df.set_index(["subject", "electrode_idx", "phoneme_pair", "word_end"])
+# late_site_groups = dict(tuple(late_acoustic_hga_normed_df.groupby(["subject", "electrode_idx", "phoneme_pair", "word_end"])))
+# late_fits = sigmoid_fit_df.set_index(["subject", "electrode_idx", "phoneme_pair", "word_end"])
+# for _, row in plot_df.iterrows():
+#     key = (row.subject, row.electrode_idx, row.phoneme_pair, row.word_end)
+#     if key not in early_site_groups:  # dropped by the endpoint-separation filter
+#         continue
+#     site_df = early_site_groups[key]
+#     early_fit = early_fits.loc[key]
+#     steps = np.sort(site_df["resampled"].unique())
+
+#     f, (hga_ax, early_ax, late_ax) = plt.subplots(1, 3, figsize=(8, 3), width_ratios=[2,1,1])
+#     dummy_ax = f.add_subplot(111)
+#     dummy_ax.set_visible(False)
+
+#     matched_n_star_plot_paper(
+#         subject=row.subject,
+#         electrode_idx=row.electrode_idx,
+#         phoneme_pair=row.phoneme_pair,
+#         word_end=row.word_end,
+#         epochs_dict=epochs_dict,
+#         qualifying_steps=[3],
+#         resampled_cmap=resampled_cmap,
+#         plot_pod=True,
+#         plot_phonemes=True,
+#         axs=(hga_ax, dummy_ax),
+#         textgrid_dir="textgrids",
+#     )
+
+#     # intermediate steps (data extraction for all sites; drawing only for plotted ones)
+#     data_i = epoch_data[row.subject]
+#     md_i = epochs_dict[row.subject].metadata
+#     times_i = epochs_dict[row.subject].times
+
+#     resampled_df = []
+#     for resampled in md_i.resampled.unique():
+#         if resampled in [1, 6]:
+#             continue
+
+#         mask = (md_i.word_end == row.word_end) & (md_i.resampled == resampled)
+#         data_resampled = data_i[mask, row.electrode_idx]
+
+#         mean = data_resampled.mean(0)
+#         se = data_resampled.std(0) / np.sqrt(data_resampled.shape[0])
+#         color = resampled_cmap[resampled]
+#         hga_ax.plot(times_i, mean, color=color, lw=2)
+#         hga_ax.fill_between(times_i, mean - se, mean + se, color=color, alpha=0.3)
+
+#     tmin_early = row.smin_early / epoch_sfreq + epoch_tmin
+#     tmax_early = row.smax_early / epoch_sfreq + epoch_tmin
+#     hga_ax.axvspan(tmin_early, tmax_early, facecolor=F_PHASE.colors["early"], edgecolor="none", alpha=0.3)
+
+#     tmin_late = row.smin_late / epoch_sfreq + epoch_tmin
+#     tmax_late = row.smax_late / epoch_sfreq + epoch_tmin
+#     hga_ax.axvspan(tmin_late, tmax_late, facecolor=F_PHASE.colors["late"], edgecolor="none", alpha=0.3)
+
+#     hga_ax.set_title(f"{row.subject} {row.electrode_idx}", y=1.1)
+
+#     ####
+
+#     sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
+#                 hue="resampled", palette=resampled_cmap, legend=False, fill=False,
+#                 showfliers=False, ax=early_ax)
+#     if np.isfinite(early_fit["sigmoid_x0"]):
+#         _r.plot_sigmoid_fit(early_ax, steps, early_fit["sigmoid_x0"], early_fit["sigmoid_k"],
+#                             color="gray", show_x0=False)
+
+#     sns.despine(ax=early_ax)
+#     early_ax.set_ylabel(None)
+#     early_ax.set_xlabel(None)
+#     early_ax.tick_params(axis="y", left=False, labelleft=False)
+#     early_ax.tick_params(axis="x", labelsize=6)
+#     early_ax.patch.set_alpha(0.5)
+
+#     early_ax.set_title(f"{row.subject} {row.electrode_idx} {row.word_end} early")
+
+#     ####
+
+#     if key not in late_site_groups:  # dropped by the endpoint-separation filter
+#         continue
+#     site_df = late_site_groups[key]
+#     late_fit = late_fits.loc[key]
+#     steps = np.sort(site_df["resampled"].unique())
+
+#     sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
+#                 hue="resampled", palette=resampled_cmap, legend=False, fill=False,
+#                 showfliers=False, ax=late_ax)
+#     if np.isfinite(late_fit["sigmoid_x0"]):
+#         _r.plot_sigmoid_fit(late_ax, steps, late_fit["sigmoid_x0"], late_fit["sigmoid_k"],
+#                             color="gray", show_x0=False)
+
+#     sns.despine(ax=late_ax)
+#     late_ax.set_ylabel(None)
+#     late_ax.set_xlabel(None)
+#     late_ax.tick_params(axis="y", left=False, labelleft=False)
+#     late_ax.tick_params(axis="x", labelsize=6)
+#     late_ax.patch.set_alpha(0.5)
+#     late_ax.set_title(f"{row.subject} {row.electrode_idx} {row.word_end} late")
+
+# %%
+both_sigmoid_df.query("site_class_early == 'categorical' and site_class_late == 'categorical'")
+
+# %%
+f, ax = plt.subplots(figsize=(4, 3))
+sns.regplot(
+    data=both_sigmoid_df.query("sig_uncorrected_early and sig_uncorrected_late"),
+    x="sigmoid_x0_early", y="sigmoid_x0_late", ax=ax)
+sns.despine(ax=ax)
+
+ax.autoscale(False)
+ax.axline((0, 0), slope=1, color="gray", linestyle="--")
+
+test_df = both_sigmoid_df.query("sig_uncorrected_early and sig_uncorrected_late")#.query("sigmoid_r2_early > 0.075 & sigmoid_r2_late > 0.075")
+print(stats.pearsonr(test_df["sigmoid_x0_early"], test_df["sigmoid_x0_late"]))
+
+# %%
+sns.scatterplot(data=both_sigmoid_df, x="sigmoid_r2_early", y="sigmoid_r2_late")
 
 # %% [markdown]
 # ## Explo: gradient late perceptual
@@ -3379,12 +3499,12 @@ late_behav_gradient_search_df = pd.merge(
     on=["subject", "electrode_idx", "phoneme_pair",
         "roi", "phase", "kind",
         "word_end", "smin", "smax"]
-)
+).astype({"resampled": int, "resampled_anchor": int})
 
 # %%
 KEYS = ["subject", "electrode_idx", "phoneme_pair", "word_end"]
 
-# only keep groups with >= 2 rows
+# only keep groups with >= 3 valid steps
 late_behav_gradient_search_df = (
     late_behav_gradient_search_df
     .groupby(KEYS)
@@ -3392,7 +3512,7 @@ late_behav_gradient_search_df = (
 )
 
 # %%
-N_PLOT = 10
+N_PLOT = 2 # 10
 BEHAV = "behavior_dummy_forced"
 
 late_behav_hga_df = []
@@ -3445,6 +3565,7 @@ for i, ((subject, electrode_idx, phoneme_pair, word_end), rows) in enumerate(tqd
         color = resampled_cmap[resampled]
 
         resampled_df.append(pd.DataFrame({
+            "epoch_idx": md_i.loc[mask].index.to_numpy(),
             "resampled": resampled,
             BEHAV: md_i.loc[mask, BEHAV].to_numpy(),
             "hga_raw": data_resampled[:, smin:smax].mean(-1),
@@ -3472,9 +3593,11 @@ for i, ((subject, electrode_idx, phoneme_pair, word_end), rows) in enumerate(tqd
 
     late_behav_hga_df.append(pd.concat(resampled_df).assign(
         subject=subject, electrode_idx=electrode_idx, phoneme_pair=phoneme_pair,
-        word_end=word_end, smin=smin, smax=smax,
+        word_end=word_end, resampled_anchor=rows.iloc[0].resampled_anchor,
+        smin=smin, smax=smax,
     ))
     if do_plot:
+        ax_top.set_title(f"{rows.iloc[0].subject} {rows.iloc[0].electrode_idx}", y=1.1)
         site_axes.append((rows.iloc[0], ax_top, ax_bot))
 
 late_behav_hga_df = pd.concat(late_behav_hga_df)
@@ -3494,8 +3617,15 @@ for row, ax_top, ax_bot in site_axes:
     site_df = site_groups[key]
     steps = np.sort(site_df["resampled"].unique())
 
-    inset_ax = ax_bot.inset_axes([0.6, 0.6, 0.35, 0.35])
-    sns.pointplot(data=site_df, x="resampled", y="hga_raw", hue=BEHAV, order=steps,
+    bottom_line_color = ax_bot.get_lines()[0].get_color()
+
+    inset_ax = ax_bot.inset_axes([0.6, 0.65, 0.35, 0.3])
+    sns.pointplot(data=site_df, x="resampled", y="hga_raw", order=steps,
+                  # we need to have hue here to enforce the ordering alignment with
+                  # linestyles. but we don't actually want hue differences so we use
+                  # a dummy palette
+                  hue=BEHAV, hue_order=[0, 1], palette=[bottom_line_color, bottom_line_color],
+                  linestyles=["-", "--"],
                   dodge=0.2, markers=".", errorbar="se", legend=False, ax=inset_ax)
     sns.despine(ax=inset_ax)
     inset_ax.set_ylabel(None)
@@ -3512,23 +3642,375 @@ for row, ax_top, ax_bot in site_axes:
 
 
 # %%
-late_behav_gradient_test_df = late_behav_gradient_search_df.copy()
-late_behav_gradient_test_df["distance_from_anchor"] = late_behav_gradient_test_df.resampled - late_behav_gradient_test_df.resampled_anchor
-late_behav_gradient_test_df["distance_from_anchor_abs"] = late_behav_gradient_test_df["distance_from_anchor"].abs()
-late_behav_gradient_test_df["cell"] = (
-    late_behav_gradient_test_df.subject.astype(str) + "_" +
-    late_behav_gradient_test_df.electrode_idx.astype(str) + "_" +
-    late_behav_gradient_test_df.phoneme_pair.astype(str) + "_" +
-    late_behav_gradient_test_df.word_end.astype(str)
+# --- build the regression frame (your code, plus a sanity check on the anchor merge) ---
+d = late_behav_gradient_search_df.copy()
+d["distance_from_anchor"] = d.resampled - d.resampled_anchor
+d["distance_from_anchor_abs"] = d["distance_from_anchor"].abs()
+d["cell"] = (
+    d.subject.astype(str) + "_" + d.electrode_idx.astype(str) + "_" +
+    d.phoneme_pair.astype(str) + "_" + d.word_end.astype(str)
 )
 
+anchor = (
+    d.query("resampled == resampled_anchor")
+    .set_index("cell")["diff"].rename("anchor_diff").reset_index()
+)
+assert anchor.cell.is_unique, "more than one anchor row per cell; merge would duplicate rows"
+
+d = d.merge(anchor, on="cell", how="left", validate="many_to_one")
+d["anchor_diff_sign"] = np.sign(d["anchor_diff"])
+d["diff_sign_corrected"] = d["diff"] * d["anchor_diff_sign"]
+
 # %%
-sns.lineplot(
-    data=late_behav_gradient_test_df,
-    x="distance_from_anchor_abs",
-    y="diff",
-    hue="cell",
-    legend=None
+# hypothesis: late perceptual effects are *gradiently* engaged across the spectrum
+# more for highly ambiguous inputs than for moderately ambiguous inputs
+# estimate a regression relating distance (in acoustic steps) from the peak perceptual
+# effect to the scalar perceptual effect
+
+
+rng = np.random.default_rng(0)
+h = (
+    late_behav_hga_df.assign(
+        cell=lambda x: x.subject.astype(str) + "_" + x.electrode_idx.astype(str) + "_" + x.phoneme_pair.astype(str) + "_" + x.word_end.astype(str)
+    )
+).reset_index(drop=True)  # concat left duplicate indices
+
+def step_diff(d):  # mean HGA(report 1) - mean HGA(report 0), per cell x step
+    m = d.groupby(["cell", "resampled_anchor", "resampled", BEHAV]).hga_raw.mean().unstack(BEHAV)
+    return (m.iloc[:, 1] - m.iloc[:, 0]).dropna().rename("diff").reset_index()
+
+strata = h.groupby(["cell", "resampled", BEHAV])
+
+res = []
+for _ in trange(50):
+    half = strata.hga_raw.transform(lambda x: rng.permutation(len(x)) % 2 == 0).astype(bool)
+    sel, ev = step_diff(h[half]), step_diff(h[~half])
+    a = sel.query("resampled == resampled_anchor").set_index("cell")  # anchor + sign from half A
+    e = ev.join(a[["resampled", "diff"]].rename(columns={"resampled": "anchor", "diff": "adiff"}), on="cell", how="inner")
+    e["dist"] = (e.resampled - e.anchor).abs()
+    e["y"] = e["diff"] * np.sign(e.adiff)  # evaluated on held-out half B
+
+    # # lmer
+    # f = smf.mixedlm("y ~ dist", e, groups=e.cell).fit()
+    # res.append((f.params["dist"], f.tvalues["dist"]))
+
+    # OLS
+    codes = e.cell.astype("category").cat.codes
+    f = smf.ols("y ~ dist", e).fit(cov_type="cluster", cov_kwds={"groups": codes})
+    res.append((f.params["dist"], f.tvalues["dist"]))
+
+res = pd.DataFrame(res, columns=["slope", "z"])
+print(res.describe().loc[["mean", "std", "min", "max"]])
+
+# %%
+# # Is the late perceptual effect graded? Test whether the report effect shrinks with
+# # acoustic distance from the step where it peaks (report x distance interaction).
+# # Split-half: the anchor step and effect sign come from half A; the effect is evaluated on half B.
+# # Cell x step fixed effects (via within-cell-step demeaning) absorb the acoustic gradient.
+
+# import numpy as np
+# import pandas as pd
+# import statsmodels.formula.api as smf
+# from tqdm.auto import trange
+
+# BEHAV = "behavior_dummy_forced"
+# N_SPLIT = 20      # splits averaged per estimate
+# N_NULL = 50 # DEV 200      # label shuffles for the null
+# DROP_ANCHOR = False   # robustness: drop dist == 0 rows from the evaluation half
+
+# rng = np.random.default_rng(0)
+
+# h = late_behav_hga_df.reset_index(drop=True).assign(
+#     cell=lambda x: (x.subject.astype(str) + "_" + x.electrode_idx.astype(str) + "_"
+#                     + x.phoneme_pair.astype(str) + "_" + x.word_end.astype(str)),
+#     report=lambda x: x[BEHAV].astype(int),
+# )
+# h["hga_z"] = h.groupby("cell").hga_raw.transform(lambda v: (v - v.mean()) / v.std())
+# h["cell_step"] = h.cell + "_" + h.resampled.astype(str)
+
+
+# def one_split(df):
+#     # split trials in half within cell x step x report
+#     half = (df.groupby(["cell", "resampled", "report"]).hga_z
+#               .transform(lambda x: rng.permutation(len(x)) % 2 == 0).astype(bool))
+#     A, B = df[half], df[~half]
+
+#     # half A: anchor = step with largest |report difference|; sign = its direction
+#     m = A.groupby(["cell", "resampled", "report"]).hga_z.mean().unstack("report").dropna()
+#     d = (m[1] - m[0]).rename("diff").reset_index()
+#     anchor = d.loc[d.groupby("cell")["diff"].apply(lambda s: s.abs().idxmax())].set_index("cell")
+
+#     # half B: align report to the anchor sign, compute distance
+#     B = B.join(anchor[["resampled", "diff"]].rename(columns={"resampled": "anchor", "diff": "adiff"}),
+#                on="cell", how="inner")
+#     B = B.assign(
+#         dist=lambda x: (x.resampled - x.anchor).abs(),
+#         r=lambda x: (2 * x.report - 1) * np.sign(x.adiff),   # +1 = report with higher HGA at anchor
+#     )
+#     if DROP_ANCHOR:
+#         B = B[B.dist > 0]
+
+#     # cell x step fixed effects via demeaning (removes the acoustic gradient)
+#     g = B.groupby("cell_step")
+#     B = B.assign(
+#         y=B.hga_z - g.hga_z.transform("mean"),
+#         r_dm=B.r - g.r.transform("mean"),
+#     )
+#     B["r_dist"] = B.r_dm * B.dist
+#     B = B[B.r_dm != 0]   # drop cell-steps with only one report in half B
+
+#     f = smf.ols("y ~ 0 + r_dm + r_dist", B).fit(
+#         cov_type="cluster", cov_kwds={"groups": B.cell.astype("category").cat.codes})
+#     return f.params["r_dist"], f.params["r_dm"]
+
+
+# def estimate(df):
+#     out = np.array([one_split(df) for _ in range(N_SPLIT)])
+#     return out.mean(0)   # (interaction slope, report effect at the anchor)
+
+
+# # observed
+# slope_obs, report_obs = estimate(h)
+
+# # null: shuffle reports within cell x step, rerun the whole pipeline
+# null = []
+# for _ in trange(N_NULL):
+#     hs = h.copy()
+#     hs["report"] = hs.groupby("cell_step").report.transform(lambda x: rng.permutation(x.values))
+#     null.append(estimate(hs)[0])
+# null = np.array(null)
+
+# p = (np.sum(null <= slope_obs) + 1) / (N_NULL + 1)   # one-sided: slope < 0 predicted
+# print(f"report effect at anchor: {report_obs:.3f}")
+# print(f"report x distance slope: {slope_obs:.3f}  (null mean {null.mean():.3f}, sd {null.std():.3f}), p = {p:.3f}")
+
+# %%
+# Graded perceptual effect: does the held-out report difference shrink with
+# distance from the peak step? One mixed model: y ~ dist + (1 | site).
+
+import numpy as np
+import pandas as pd
+import statsmodels.formula.api as smf
+
+BEHAV = "behavior_dummy_forced"
+N_SPLITS = 20
+
+h = late_behav_hga_df.reset_index(drop=True).assign(
+    cell=lambda x: (x.subject.astype(str) + "_" + x.electrode_idx.astype(str) + "_"
+                    + x.phoneme_pair.astype(str) + "_" + x.word_end.astype(str)),
+    report=lambda x: x[BEHAV].astype(int),
+)
+h["hga_z"] = h.groupby("cell").hga_raw.transform(lambda v: (v - v.mean()) / v.std())
+
+
+def report_diff(df):
+    m = df.groupby(["cell", "subject", "electrode_idx", "word_end", "smin", "smax",
+                    "resampled", "report"]).hga_z.mean().unstack("report").dropna()
+    return (m[1] - m[0]).rename("diff").reset_index()
+
+
+def held_out_diffs(seed):
+    rng = np.random.default_rng(seed)
+    half = (h.groupby(["cell", "subject", "electrode_idx", "word_end", "smin", "smax",
+                       "resampled", "report"]).hga_z
+              .transform(lambda x: rng.permutation(len(x)) % 2 == 0).astype(bool))
+    dA, dB = report_diff(h[half]), report_diff(h[~half])
+
+    # anchor and sign from half A; evaluate on half B
+    anchor = dA.loc[dA.groupby("cell")["diff"].apply(lambda s: s.abs().idxmax())].set_index("cell")
+    dB = dB.join(anchor[["resampled", "diff"]].rename(columns={"resampled": "anchor", "diff": "adiff"}),
+                 on="cell", how="inner")
+    dB["dist"] = (dB.resampled - dB.anchor).abs()
+    dB["y"] = dB["diff"] * np.sign(dB.adiff)
+    return dB
+
+
+# main result: one split
+d = held_out_diffs(seed=0)
+fit = smf.mixedlm("y ~ dist", d, groups=d.cell).fit()
+print(fit.summary().tables[1].loc[["Intercept", "dist"]])
+
+# robustness: slope across other splits
+slopes = [smf.mixedlm("y ~ dist", (dd := held_out_diffs(s)), groups=dd.cell).fit().params["dist"]
+          for s in range(1, N_SPLITS + 1)]
+print(f"slope across {N_SPLITS} splits: median {np.median(slopes):.3f}, range [{min(slopes):.3f}, {max(slopes):.3f}]")
+
+# %%
+# main curve: mean held-out report difference by distance from peak, across sites
+site_curve = d.groupby(["cell", "dist"]).y.mean().reset_index()
+curve = site_curve.groupby("dist").y.agg(["mean", "sem", "size"])
+
+fig, ax = plt.subplots(figsize=(3, 3))
+
+# # per-site lines (faint)
+# for _, g in site_curve.groupby("cell"):
+#     ax.plot(g.dist, g.y, color="gray", alpha=0.15, lw=0.8)
+
+# population mean ± SEM
+ax.errorbar(curve.index, curve["mean"], yerr=curve["sem"], marker="o", color="k", zorder=3)
+
+# mixed-model fit line
+xs = np.array([0, curve.index.max()])
+ax.plot(xs, fit.params["Intercept"] + fit.params["dist"] * xs, color="C3", lw=1.5)
+
+ax.axhline(0, color="gray", ls="--", lw=1)
+ax.set_xlabel("Distance from peak step")
+ax.set_ylabel("Perceptual effect (HGA $z$)")
+# for dist, row in curve.iterrows():
+#     ax.annotate(f"n={int(row['size'])}", (dist, row["mean"]), textcoords="offset points",
+#                 xytext=(5, 5), fontsize=7)
+
+sns.despine(ax=ax)
+
+
+# %%
+def site_fit(g):
+    if g.dist.nunique() < 2:
+        return pd.Series(dtype=float)
+    slope, icpt = np.polyfit(g.dist, g.y, 1)
+    r2 = np.corrcoef(g.dist, g.y)[0, 1] ** 2 if len(g) > 2 else np.nan
+    return pd.Series({"slope": slope, "r2": r2, "n_steps": len(g)})
+
+site_df = d.groupby(["cell", "subject", "electrode_idx", "word_end", "smin", "smax", "anchor"]).apply(site_fit).reset_index()
+
+plot_n = 5
+late_behav_hga_grouper = late_behav_hga_df.groupby(["subject", "electrode_idx", "word_end"])
+plot_df = site_df.sort_values("r2", ascending=False).query("n_steps >= 3")
+# plot at max 2 from any given subject
+# plot_df = plot_df.groupby("subject").head(2)
+for plot_row in plot_df.head(plot_n).itertuples():
+    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(3, 4))
+    # f, ax_bot = plt.subplots(1, 1, figsize=(3, 2))
+    # ax_top = f.add_subplot(111)
+    # ax_top.set_visible(False)
+
+    matched_n_star_plot_paper(
+        subject=plot_row.subject,
+        electrode_idx=plot_row.electrode_idx,
+        phoneme_pair=WORD_END_TO_PHONEME_PAIR[plot_row.word_end],
+        word_end=plot_row.word_end,
+        epochs_dict=epochs_dict,
+        qualifying_steps=[plot_row.anchor],
+        resampled_cmap=resampled_cmap,
+        plot_pod=True,
+        plot_phonemes=True,
+        axs=(ax_top, ax_bot),
+        textgrid_dir="textgrids",
+    )
+
+    ax_bot.set_title(f"{plot_row.subject} {plot_row.electrode_idx}")
+    tmin = plot_row.smin / epoch_sfreq + epoch_tmin
+    tmax = plot_row.smax / epoch_sfreq + epoch_tmin
+    ax_bot.axvspan(tmin, tmax, facecolor=F_PHASE.colors["late"], edgecolor="none", alpha=0.3)
+
+    site_step_df = late_behav_hga_grouper.get_group((plot_row.subject, plot_row.electrode_idx, plot_row.word_end))
+    steps = np.sort(site_step_df["resampled"].unique())
+
+    bottom_line_color = ax_bot.get_lines()[0].get_color()
+    inset_ax = ax_bot.inset_axes([0.6, 0.65, 0.35, 0.3])
+    sns.pointplot(data=site_step_df, x="resampled", y="hga_raw", order=steps,
+                    # we need to have hue here to enforce the ordering alignment with
+                    # linestyles. but we don't actually want hue differences so we use
+                    # a dummy palette
+                    hue=BEHAV, hue_order=[0, 1], palette=[bottom_line_color, bottom_line_color],
+                    linestyles=["-", "--"],
+                    dodge=0.2, markers=".", errorbar="se", legend=False, ax=inset_ax)
+    sns.despine(ax=inset_ax)
+    inset_ax.set_ylabel(None)
+    inset_ax.set_xlabel(None)
+    inset_ax.tick_params(axis="y", left=False, labelleft=False)
+    inset_ax.tick_params(axis="x", labelsize=6)
+    inset_ax.patch.set_alpha(0.5)
+
+    # highlight the top resampled row in the inset pointplot
+    resampled_anchor_value = (steps == plot_row.anchor).nonzero()[0][0]
+    inset_ax.axvspan(
+        resampled_anchor_value - 0.5, resampled_anchor_value + 0.5, color="gray", alpha=0.3
+    )
+
+
+# %% [markdown]
+# ### Specific site studies
+
+# %%
+
+def plot_graded_late_perceptual(
+    plot_subject, plot_electrode_idx, plot_phoneme_pair, plot_word_end, plot_resampled_steps
+):
+    n_rows = 1 # len(plot_resampled_steps)
+    n_cols = 2
+    f, axs = plt.subplots(
+        n_rows, n_cols, figsize=(n_cols*4, n_rows*3),
+        sharey=True, sharex=True)
+    axs = np.atleast_2d(axs)
+    dummy_ax = f.add_subplot(111)
+    dummy_ax.set_visible(False)
+
+    data_i = epoch_data[plot_subject]
+    md_i = epochs_dict[plot_subject].metadata
+    times_ = epochs_dict[plot_subject].times
+
+    xlim = OFFSET_DICT.get(plot_word_end, 1.0) + 0.1
+    style_map = dict(zip(PHONEME_PAIR_TO_WORD_ENDS[plot_phoneme_pair], ["-", "--"]))
+    # make a linear colormap from the resampled steps
+    resampled_cmap_i = dict(zip(plot_resampled_steps, sns.color_palette("viridis", len(plot_resampled_steps))))
+
+    plot_row = late_behav_gradient_search_df.query(
+        f"subject == '{plot_subject}' and electrode_idx == {plot_electrode_idx} "
+        f"and word_end == '{plot_word_end}' and resampled == resampled_anchor"
+    ).iloc[0]
+    bhv_labels = PHONEME_PAIR_TO_WORD_ENDS[plot_phoneme_pair]
+
+    tmin = plot_row.smin / epoch_sfreq + epoch_tmin
+    tmax = plot_row.smax / epoch_sfreq + epoch_tmin
+
+    for bhv_val, bhv_label in enumerate(bhv_labels):
+        ax = axs[0, bhv_val]
+
+        for j, resampled_step in enumerate(plot_resampled_steps):
+            mask = (
+                (md_i.word_end == plot_word_end) & (md_i.resampled == resampled_step)
+                & (md_i["behavior_dummy_forced"] == bhv_val)
+            )
+            trials = data_i[mask, plot_electrode_idx]
+            if trials.shape[0] == 0:
+                continue
+            mean = trials.mean(0)
+            if trials.shape[0] < 2:
+                se = 0
+            else:
+                se = trials.std(0) / np.sqrt(trials.shape[0])
+
+            color = resampled_cmap_i[resampled_step]
+            bhv_label = PHONEME_PAIR_TO_WORD_ENDS[plot_phoneme_pair][bhv_val]
+            style = style_map[bhv_label]
+
+            ax.plot(times_, mean, color=color, lw=1, alpha=0.9, label=f"{resampled_step}", linestyle=style)
+            ax.fill_between(times_, mean - se, mean + se, color=color, alpha=0.3)
+
+        ax.set_title(f"{plot_subject} {plot_electrode_idx} {plot_word_end} -> {bhv_label}")
+        ax.set_xlim(-0.05, xlim)
+
+        ax.axvspan(tmin, tmax, facecolor=F_PHASE.colors["late"], edgecolor="none", alpha=0.3)
+
+        sns.despine(ax=ax)
+
+    ax.legend(loc="upper right", bbox_to_anchor=(1, 1))
+
+plot_graded_late_perceptual(
+    "EC260", 234, "pb", "beneficial", [3, 4, 5]
+)
+plot_graded_late_perceptual(
+    "EC260", 219, "pb", "beneficial", [3, 4, 5]
+)
+plot_graded_late_perceptual(
+    "EC243", 92, "dn", "necessary", [2, 3, 4]
+)
+plot_graded_late_perceptual(
+    "EC250", 196, "pb", "beneficial", [2, 3, 4]
+)
+plot_graded_late_perceptual(
+    "EC243", 163, "pb", "beneficial", [2, 3, 4, 5]
 )
 
 # %% [markdown]
@@ -3586,6 +4068,8 @@ ax = sns.scatterplot(data=check_df,
     y="late_to_early_mean")
 ax.axhline(0.5, color="gray", linestyle="--")
 ax.axvline(0.5, color="gray", linestyle="--")
+ax.set_xlim(0, 1)
+ax.set_ylim(0, 1)
 
 # # shade region where we are declaring that early region does not encode
 # # perceptual information
@@ -3637,7 +4121,7 @@ sns.despine(ax=ax)
 
 # %%
 for _, row in plot_exs1_df.iterrows():
-    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(4, 6))
+    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(3, 4))
     dummy_ax = f.add_subplot(111)
     dummy_ax.set_visible(False)
     matched_n_star_plot_paper(
@@ -3650,6 +4134,7 @@ for _, row in plot_exs1_df.iterrows():
         resampled_cmap=resampled_cmap,
         **gallery_kwargs,
     )
+    f.suptitle(f"{row.subject} {row.electrode_idx}", y=1.01)
 
     tmin_early, tmax_early = row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
     tmin_late, tmax_late = row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
@@ -3660,7 +4145,7 @@ for _, row in plot_exs1_df.iterrows():
 
 # %%
 for _, row in plot_exs2_df.iterrows():
-    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(4, 6))
+    f, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(3, 4))
     dummy_ax = f.add_subplot(111)
     dummy_ax.set_visible(False)
     matched_n_star_plot_paper(
@@ -3673,6 +4158,7 @@ for _, row in plot_exs2_df.iterrows():
         resampled_cmap=resampled_cmap,
         **gallery_kwargs,
     )
+    f.suptitle(f"{row.subject} {row.electrode_idx}", y=1.01)
 
     tmin_early, tmax_early = row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
     tmin_late, tmax_late = row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
@@ -3879,3 +4365,114 @@ corr_wide.groupby("site_type").apply(lambda xs: stats.wilcoxon(xs.z_congruent, x
 
 # %%
 sns.displot(data=corr_wide, x="z_diff", hue="site_type", kind="kde")
+
+# %% [markdown]
+# ### Explo: late acoustic but not early
+
+# %%
+ac_check_df = (
+    acoustic_earlylate_decoding_df
+    .query("sig_uncorrected_late")
+    .sort_values("p_late")
+)
+ac_check_df
+
+# %%
+stats.wilcoxon(ac_check_df.late_to_early_mean, 0.5)
+
+# %%
+stats.wilcoxon(ac_check_df.late_to_early_mean, ac_check_df.early_to_early_mean)
+
+# %%
+# examples 1: early performs very poorly and late transfers well
+plot_ac_exs1_df = ac_check_df.query("early_to_early_mean < 0.5 and late_to_early_mean > 0.65").sort_values("late_to_early_mean", ascending=False).head(10)
+plot_ac_exs1_df
+
+# %%
+# examples 2: early performs well; late transfers below chance (==> change of code to reflect early performing well)
+plot_ac_exs2_df = ac_check_df.query("early_to_early_mean > 0.7 and late_to_early_mean < 0.3").sort_values("early_to_early_mean", ascending=False).head(10)
+plot_ac_exs2_df
+
+# %%
+f, ax = plt.subplots(figsize=(6, 6))
+ax = sns.scatterplot(data=ac_check_df,
+    x="early_to_early_mean",
+    y="late_to_early_mean")
+ax.axhline(0.5, color="gray", linestyle="--")
+ax.axvline(0.5, color="gray", linestyle="--")
+ax.set_xlim(0, 1)
+ax.set_ylim(0, 1)
+
+ax.axline((0, 0), slope=1, color="gray", linestyle="--")
+
+ax.set_ylabel("Late -> early generalization")
+ax.yaxis.set_major_formatter(PercentFormatter(1))
+
+ax.set_xlabel("Early -> early generalization")
+ax.xaxis.set_major_formatter(PercentFormatter(1))
+
+# outline exs1 and exs2
+ax.scatter(
+    plot_ac_exs1_df["early_to_early_mean"],
+    plot_ac_exs1_df["late_to_early_mean"],
+    facecolor="none",
+    edgecolor="red",
+    label="Exs1"
+)
+ax.scatter(
+    plot_ac_exs2_df["early_to_early_mean"],
+    plot_ac_exs2_df["late_to_early_mean"],
+    facecolor="none",
+    edgecolor="yellow",
+    label="Exs2"
+)
+
+sns.despine(ax=ax)
+
+# %%
+for _, row in plot_ac_exs1_df.iterrows():
+    f, ax_top = plt.subplots(figsize=(3, 3))
+    dummy_ax = f.add_subplot(111)
+    dummy_ax.set_visible(False)
+    matched_n_star_plot_paper(
+        subject=row.subject,
+        electrode_idx=row.electrode_idx,
+        phoneme_pair=row.phoneme_pair,
+        word_end=row.word_end,
+        qualifying_steps=[3],
+        axs=(ax_top, dummy_ax),
+        resampled_cmap=resampled_cmap,
+        **gallery_kwargs,
+    )
+    f.suptitle(f"{row.subject} {row.electrode_idx}", y=1.01)
+
+    tmin_early, tmax_early = row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
+    tmin_late, tmax_late = row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
+
+    for ax in [ax_top]:
+        ax.axvspan(tmin_early, tmax_early, color=F_PHASE.colors["early"], alpha=0.3)
+        ax.axvspan(tmin_late, tmax_late, color=F_PHASE.colors["late"], alpha=0.3)
+
+# %%
+for _, row in plot_ac_exs2_df.iterrows():
+    f, ax_top = plt.subplots(figsize=(3, 3))
+    dummy_ax = f.add_subplot(111)
+    dummy_ax.set_visible(False)
+    matched_n_star_plot_paper(
+        subject=row.subject,
+        electrode_idx=row.electrode_idx,
+        phoneme_pair=row.phoneme_pair,
+        word_end=row.word_end,
+        qualifying_steps=[3],
+        axs=(ax_top, dummy_ax),
+        resampled_cmap=resampled_cmap,
+        **gallery_kwargs,
+    )
+    f.suptitle(f"{row.subject} {row.electrode_idx}", y=1.01)
+
+    tmin_early, tmax_early = row[["smin_early", "smax_early"]] / epoch_sfreq + epoch_tmin
+    tmin_late, tmax_late = row[["smin_late", "smax_late"]] / epoch_sfreq + epoch_tmin
+
+    for ax in [ax_top]:
+        ax.axvspan(tmin_early, tmax_early, color=F_PHASE.colors["early"], alpha=0.3)
+        ax.axvspan(tmin_late, tmax_late, color=F_PHASE.colors["late"], alpha=0.3)
