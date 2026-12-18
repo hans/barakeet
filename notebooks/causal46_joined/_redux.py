@@ -1052,3 +1052,35 @@ def cluster_transfer_trajectories(transfer_df, direction, n_clusters, plot_tg_fn
     }
     return dict(sites_df=sites_df, warp_x=warp_x, traj_matrix=traj_matrix,
                 kmeans=kmeans, exemplars=exemplars, figs=figs)
+
+# ----------------------------------------------------------------------------
+# Fit-demo figure (late acoustic categorical vs graded)
+# ----------------------------------------------------------------------------
+def plot_fit_demo_example_site(ax, site_df, fit, winner, class_colors, resampled_cmap,
+                               loser_color="0.5"):
+    """Boxplot of one site's normalized HGA per step with sigmoid + linear fits.
+
+    `site_df` has `resampled` and `hga_norm` (one norm fold); `fit` is that site's
+    fit row (sigmoid_x0/k, linear_x0/slope). The `winner` model ("categorical" ->
+    sigmoid, "graded" -> linear) is drawn solid in `class_colors[winner]`, the
+    other dashed in `loser_color`.
+    """
+    steps = np.arange(1, 7)
+    xs = np.linspace(1, 6, 200)
+    sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
+                hue="resampled", palette=resampled_cmap, legend=False, fill=False,
+                showfliers=False, linewidth=0.8, ax=ax)
+    curves = {
+        "categorical": sigmoid_model_2p(xs, fit["sigmoid_x0"], fit["sigmoid_k"]),
+        "graded": linear_model_2p(xs, fit["linear_x0"], fit["linear_slope"]),
+    }
+    for label, y in curves.items():
+        if label == winner:
+            ax.plot(xs - 1, y, color=class_colors[label], lw=1.5, zorder=10)
+        else:
+            ax.plot(xs - 1, y, color=loser_color, ls="--", lw=1, zorder=9)
+    ax.set_xticks(steps - 1, steps)
+    ax.set_yticks([])
+    ax.set_xlabel(None)
+    ax.set_ylabel(None)
+    sns.despine(ax=ax)
