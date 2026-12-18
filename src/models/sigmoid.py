@@ -74,7 +74,7 @@ def sigmoid_model_2p(x, x0, k):
     return 1.0 / (1.0 + np.exp(-(x - x0) / k))
 
 
-SIGMOID_2P_BOUNDS = ([0.5, 0.15], [6.5, 3.0])
+SIGMOID_2P_BOUNDS = ([0.5, 0.15], [6.5, 1.0])
 
 def grid_p0(func, x, y, x0_grid=None, k_grid=None):
     X0, K = np.meshgrid(x0_grid, k_grid, indexing="ij")

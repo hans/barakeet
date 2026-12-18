@@ -14,7 +14,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.transforms import blended_transform_factory
 from tqdm.auto import tqdm
 
-from src.stimuli import OFFSET_DICT, WORD_PHASES
+from src.stimuli import OFFSET_DICT, WORD_PHASES, PHONEME_PAIR_TO_WORD_ENDS
 
 sys.path.insert(0, str(Path(".").resolve() / "notebooks" / "causal46_joined"))
 from _within_completion import (
@@ -324,6 +324,7 @@ def matched_n_star_plot_paper(
 
     textgrid_dir=None,
     plot_phonemes=False,
+    plot_phoneme_axis=None,
     plot_first_sound=True,
 
     plot_pod=False,
@@ -381,7 +382,11 @@ def matched_n_star_plot_paper(
     """
 
     if xlim is None:
-        xlim = OFFSET_DICT.get(word_end, 1.0) + 0.1
+        other_word_end = next(iter(set(PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]) - {word_end}))
+        xlim = max(
+            OFFSET_DICT.get(word_end, 1.0) + 0.1,
+            OFFSET_DICT.get(other_word_end, 1.0) + 0.1,
+        )
 
     if (plot_phonemes or plot_first_sound) and textgrid_dir is None:
         raise ValueError("`textgrid_dir` must be provided if `plot_phonemes=True`")
@@ -410,6 +415,9 @@ def matched_n_star_plot_paper(
         assert len(axs) == 2
         ax_top, ax_bot = axs
         fig = ax_top.get_figure()
+
+    if plot_phoneme_axis is None:
+        plot_phoneme_axis = ax_top
 
     # prepare aesthetics
     step_colors = {1: resampled_cmap[1], 6: resampled_cmap[6]}
@@ -565,7 +573,7 @@ def matched_n_star_plot_paper(
                     textgrid_file=textgrid_file.name,
                     vline_extent=1.0,
                     tmax=xlim,
-                    include_phonemes=ax == ax_top,
+                    include_phonemes=ax == plot_phoneme_axis,
                     include_first_phoneme_offset=False,
                 )
 
@@ -605,7 +613,5 @@ def matched_n_star_plot_paper(
 
     ax_top.set_gid(f"subj-{subject}_e{electrode_idx}_p-{phoneme_pair}_we-{word_end}_top")
     ax_bot.set_gid(f"subj-{subject}_e{electrode_idx}_p-{phoneme_pair}_we-{word_end}_bot")
-
-    fig.tight_layout()
 
     return fig

@@ -155,6 +155,10 @@ F_CONJ = Factor.from_tuples(
 # Highlight color for early and late perceptual effects
 EPP_COLOR = "#1b7837"
 LPP_COLOR = "#762a83"
+F_PHASE = Factor.from_tuples(
+    ("early", EPP_COLOR, "Early"),
+    ("late", LPP_COLOR, "Late")
+)
 
 # purple for light accent elements
 ACCENT_COLOR = "#c2a5cf"        # light purple
@@ -352,6 +356,7 @@ def add_textgrid(
                 transform=transforms.blended_transform_factory(
                     ax.transData, ax.transAxes
                 ),
+                gid="textgrid-phoneme",
             )
 
         # add offset of first phoneme as vertical line

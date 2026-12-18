@@ -1,11 +1,12 @@
 import itertools
 from typing import Optional
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from matplotlib import gridspec
+from matplotlib import gridspec, transforms
 from matplotlib.offsetbox import (
     AnchoredOffsetbox,
     DrawingArea,
@@ -13,7 +14,7 @@ from matplotlib.offsetbox import (
     TextArea,
     VPacker,
 )
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Rectangle, FancyArrowPatch
 from scipy import stats
 from sklearn.cluster import KMeans
 from sklearn.linear_model import LogisticRegression
@@ -31,7 +32,7 @@ from src.models.sigmoid import (
     linear_model_2p,
 )
 from src.stimuli import OFFSET_DICT, PHONEME_PAIR_TO_WORD_ENDS
-from src.viz_paper import EPP_COLOR, LPP_COLOR, resampled_cmap
+from src.viz_paper import EPP_COLOR, LPP_COLOR, resampled_cmap, F_PHASE
 
 epoch_sfreq = 100
 epoch_tmin = -0.4
@@ -58,29 +59,101 @@ def _swatch(color, width=12, height=4, alpha=0.6):
 def line(text, color="black"):
     return TextArea(text, textprops=dict(color=color))
 
-def fancy_x(ax, parts, bbox_to_anchor=(0.5, -0.15)):
+def fancy_x(ax, parts, bbox_to_anchor=(0.5, -0.15),
+            ha="center", va="top", text_align=None):
+    """
+    ha/va: which point of the label block is pinned to bbox_to_anchor
+           (ha: left/center/right, va: top/center/bottom).
+    text_align: alignment of the lines within the block; defaults to ha.
+    """
+    v = {"top": "upper", "center": "center", "bottom": "lower"}[va]
+    loc = "center" if (v == "center" and ha == "center") else f"{v} {ha}"
+
     ax.set_xlabel("")
-    xbox = VPacker(pad=0, sep=1, align="center", children=parts)
+    xbox = VPacker(pad=0, sep=1, align=text_align or ha, children=parts)
     ax.add_artist(AnchoredOffsetbox(
-        loc="upper center", child=xbox, frameon=False,
+        loc=loc, child=xbox, frameon=False,
         pad=0., borderpad=0.,
         bbox_to_anchor=bbox_to_anchor,
         bbox_transform=ax.transAxes))
 
-def fancy_y(ax, parts, vpacker_align="center", bbox_to_anchor=(-0.1, 0.5)):
+def fancy_y(ax, parts, vpacker_align="center", bbox_to_anchor=(-0.1, 0.5),
+            ha="right", va="center"):
+    """
+    ha/va: which point of the label block is pinned to bbox_to_anchor
+           (ha: left/center/right, va: top/center/bottom).
+    vpacker_align: alignment of the lines within the block (left/center/right).
+    """
+    v = {"top": "upper", "center": "center", "bottom": "lower"}[va]
+    loc = "center" if (v == "center" and ha == "center") else f"{v} {ha}"
+
     ax.set_ylabel("")
     ybox = VPacker(pad=0, sep=1, align=vpacker_align, children=parts)
     ax.add_artist(AnchoredOffsetbox(
-        loc="center right", child=ybox, frameon=False,
+        loc=loc, child=ybox, frameon=False,
         pad=0., borderpad=0.,
         bbox_to_anchor=bbox_to_anchor,
         bbox_transform=ax.transAxes))
 
-def swatched_label(text, color):
-    return HPacker(pad=0, sep=3, align="center", children=[
+def swatched_label(text, color, uncolored_text_pre=None, uncolored_text_post=None):
+    children = [
         _swatch(color),
         line(text, color),
-    ])
+    ]
+    if uncolored_text_pre is not None:
+        children.insert(0, line(uncolored_text_pre))
+    if uncolored_text_post is not None:
+        children.append(line(uncolored_text_post))
+    return HPacker(pad=0, sep=3, align="center", children=children)
+
+
+def add_transfer_icon(ax, train, test, xy, size=(0.2, 0.13), label=None,
+                      colors=None, fontsize=7, label_fontsize=9, lw=0.6):
+    """Draw a two-row (train / test) timeline icon on an existing axis.
+
+    ax      : host axis
+    train   : 'early' or 'late' (window the decoder was fit on)
+    test    : 'early' or 'late' (window it was evaluated on)
+    xy      : lower-left corner of the icon, in ax axes-fraction coords
+              (values outside 0-1 put it next to the plot, e.g. under the x ticks)
+    size    : (width, height) in axes-fraction coords
+    label   : optional text drawn centred under the icon (e.g. 'Late → early (AUC)')
+    """
+    WINDOW_X = {"early": (0.12, 0.38), "late": (0.60, 0.86)}  # box spans in icon coords
+
+    colors = colors or \
+        {"early": F_PHASE.colors["early"], "late": F_PHASE.colors["late"]}
+    icon = ax.inset_axes([*xy, *size], transform=ax.transAxes)
+    icon.set_xlim(0, 1)
+    icon.set_ylim(0, 1)
+    icon.axis("off")
+    icon.patch.set_alpha(0)
+
+    box_h = 0.22
+    rows = {"train": (0.85, train), "test": (0.15, test)}
+    for name, (y, active) in rows.items():
+        icon.plot([0, 1], [y, y], color="0.4", lw=lw, clip_on=False)
+        icon.text(-0.04, y, name, ha="right", va="center", fontsize=fontsize,
+                  color="0.3", clip_on=False)
+        for win, (x0, x1) in WINDOW_X.items():
+            on = win == active
+            icon.add_patch(Rectangle(
+                (x0, y - box_h / 2), x1 - x0, box_h,
+                facecolor=colors[win] if on else "0.85",
+                alpha=1 if on else 0.6, edgecolor="none", clip_on=False))
+
+    cx = lambda w: sum(WINDOW_X[w]) / 2
+    gap = -0.05
+    icon.add_patch(FancyArrowPatch(
+        (cx(train), rows["train"][0] - box_h / 2 - gap),
+        (cx(test), rows["test"][0] + box_h / 2 + gap),
+        arrowstyle="-|>", mutation_scale=8, lw=1.0,
+        color=colors[train], clip_on=False))
+
+    if label:
+        icon.text(0.5, -0.25, label, ha="center", va="top",
+                  fontsize=label_fontsize, clip_on=False)
+    return icon
 
 
 def plot_gallery(
@@ -88,25 +161,30 @@ def plot_gallery(
     epochs_dict,
     spans,                       # list of (smin_col, smax_col, color, panel)
     qualifying,                  # int | list | column-name str | callable(row)->list
-    two_panel=True,
+    panels=("top", "bottom"),
     plot_n=12,
     n_cols=3,
     sort_by=None,                # column to sort_values() by first (e.g. "p", "max_p")
     dedupe=("subject", "electrode_idx", "word_end"),
     title=lambda row: f"{row.subject} {row.electrode_idx} {row.word_end}",
     do_tqdm=False,
+    facet_size=(4, 5),
     **starplot_kwargs,
 ):
     """Star-plot gallery of the top `plot_n` rows of `plot_rows`.
 
+    panels: "top", "bottom", or ("top", "bottom"). With one panel, the other
+            star-plot panel is drawn to a hidden throwaway axis.
     spans:  each (smin_col, smax_col, color, panel) shades [smin,smax] (in samples,
-            converted to time) on the given panel. panel is "top" or "bottom"; in
-            single-panel mode both map to the one real axis.
+            converted to time) on the given panel. In single-panel mode both
+            "top" and "bottom" map to the one real axis.
     qualifying:  passed as `qualifying_steps`. int/list -> used verbatim; str -> row[str]
             wrapped in a list; callable -> qualifying(row).
-    two_panel:  True draws top+bottom axes (perceptual); False draws one axis and
-            sends the star-plot's bottom panel to a shared throwaway axis (acoustic).
     """
+    panels = [panels] if isinstance(panels, str) else list(panels)
+    assert set(panels) <= {"top", "bottom"} and panels
+    two_panel = len(panels) == 2
+
     def resolve_qual(row):
         if callable(qualifying):
             return qualifying(row)
@@ -129,13 +207,13 @@ def plot_gallery(
     plot_n = min(plot_n, len(rows))
     n_rows = (plot_n + n_cols - 1) // n_cols
     if two_panel:
-        f = plt.figure(figsize=(n_cols * 4, n_rows * 5), constrained_layout=True)
+        f = plt.figure(figsize=(n_cols * facet_size[0], n_rows * facet_size[1]), constrained_layout=True)
         outer = gridspec.GridSpec(n_rows, n_cols, figure=f, wspace=0.4, hspace=0.35)
         dummy_ax = None
     else:
-        f, axs = plt.subplots(n_rows, n_cols, figsize=(n_cols * 4, n_rows * 3))
+        f, axs = plt.subplots(n_rows, n_cols, figsize=(n_cols * facet_size[0], n_rows * facet_size[1]))
         axs = np.atleast_1d(axs).flatten()
-        dummy_ax = f.add_subplot(111)     # star-plot's bottom panel is drawn here, then hidden
+        dummy_ax = f.add_subplot(111)     # the unrequested star-plot panel is drawn here, then hidden
         dummy_ax.set_visible(False)
 
     iter_ = zip(range(plot_n), rows.iterrows())
@@ -146,9 +224,13 @@ def plot_gallery(
             inner = outer[i // n_cols, i % n_cols].subgridspec(2, 1, height_ratios=[1, 1], hspace=0.05)
             ax_top = f.add_subplot(inner[0])
             ax_bottom = f.add_subplot(inner[1], sharex=ax_top)
-        else:
-            ax_top = axs[i]
-            ax_bottom = dummy_ax          # single real axis; bottom is the throwaway
+            real_axes = {"top": ax_top, "bottom": ax_bottom}
+        elif panels == ["top"]:
+            ax_top, ax_bottom = axs[i], dummy_ax
+            real_axes = {"top": ax_top, "bottom": ax_top}
+        else:  # ["bottom"]
+            ax_top, ax_bottom = dummy_ax, axs[i]
+            real_axes = {"top": ax_bottom, "bottom": ax_bottom}
 
         qualifying_steps = [int(x) for x in resolve_qual(row)]
 
@@ -159,70 +241,107 @@ def plot_gallery(
             qualifying_steps=qualifying_steps,
             resampled_cmap=resampled_cmap,
             axs=(ax_top, ax_bottom),
+            plot_phoneme_axis=ax_top if "top" in panels else ax_bottom,
             **starplot_kwargs,
         )
 
-        ax_top.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_acoustic_we-{row.word_end}")
-        ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{row.word_end}_qs-{qualifying_steps}")
+        if "top" in panels:
+            ax_top.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_acoustic_we-{row.word_end}")
+        if "bottom" in panels:
+            ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{row.word_end}_qs-{qualifying_steps}")
+        if panels == ["top"]:
+            ax_top.set_xlabel(dummy_ax.get_xlabel())  # x label lives on the hidden bottom panel
 
-        panels = {"top": ax_top, "bottom": ax_bottom if two_panel else ax_top}
         for smin_col, smax_col, color, panel in spans:
-            shade(panels[panel], row, smin_col, smax_col, color)
+            shade(real_axes[panel], row, smin_col, smax_col, color)
 
-        ax_top.set_title(title(row), y=1.1)
+        real_axes[panels[0]].set_title(title(row), y=1.1)
+
+    for ax in (axs[plot_n:] if not two_panel else []):
+        ax.set_visible(False)
+    if dummy_ax is not None:
+        dummy_ax.remove()
 
     return f
 
 
 def plot_both(rows, epochs_dict, qualifying_steps, spans,
-              two_panel=True,
+              panels=("top", "bottom"),
               axs=None, figsize=(6, 5), **plot_kwargs):
+    """panels: "top", "bottom", or ("top", "bottom")."""
     assert len(rows) == 2
     assert rows.phoneme_pair.nunique() == 1
     phoneme_pair = rows.iloc[0].phoneme_pair
+    panels = [panels] if isinstance(panels, str) else list(panels)
+    assert set(panels) <= {"top", "bottom"} and panels
 
     def shade(ax, row, smin_col, smax_col, color):
         tmin, tmax = row[[smin_col, smax_col]] / epoch_sfreq + epoch_tmin
         ax.axvspan(tmin, tmax, facecolor=color, edgecolor=None, alpha=0.3)
 
     if axs is None:
-        f, axs = plt.subplots(2, 2, figsize=figsize)
-    ax_we1_top = axs[0, 0]
-    ax_we1_bottom = axs[1, 0]
-    ax_we2_top = axs[0, 1]
-    ax_we2_bottom = axs[1, 1]
+        f, axs = plt.subplots(len(panels), 2, figsize=figsize, sharey=True, constrained_layout=True)
+    else:
+        f = np.ravel(axs)[0].figure
+    axs = np.atleast_2d(axs)
+
+    # one hidden dummy per column so annotations don't mix across word ends
+    dummies = []
+    for i in range(2):
+        d = f.add_axes([0, 0, 1, 1], label=f"_dummy{i}")
+        d.set_visible(False)
+        dummies.append(d)
+    col_axes = {p: axs[i] for i, p in enumerate(panels)}
+    tops = col_axes.get("top", dummies)
+    bottoms = col_axes.get("bottom", dummies)
 
     word_ends = PHONEME_PAIR_TO_WORD_ENDS[phoneme_pair]
     rows = rows.set_index("word_end").loc[word_ends]
-    for (we, row), ax_top, ax_bottom in zip(rows.iterrows(), [ax_we1_top, ax_we2_top], [ax_we1_bottom, ax_we2_bottom]):
+    for (we, row), ax_top, ax_bottom in zip(rows.iterrows(), tops, bottoms):
         if isinstance(qualifying_steps, str):
-            qualifying_steps = [getattr(row, qualifying_steps)]
+            qs = [getattr(row, qualifying_steps)]
         elif isinstance(qualifying_steps, int):
-            qualifying_steps = [qualifying_steps]
-        qualifying_steps = [int(x) for x in qualifying_steps]
+            qs = [qualifying_steps]
+        else:
+            qs = qualifying_steps
+        qs = [int(x) for x in qs]
 
         matched_n_star_plot_paper(
             subject=row.subject, electrode_idx=row.electrode_idx,
             phoneme_pair=row.phoneme_pair,
             word_end=we,
             epochs_dict=epochs_dict,
-            qualifying_steps=qualifying_steps,
+            qualifying_steps=qs,
             resampled_cmap=resampled_cmap,
+            plot_phoneme_axis=ax_top if "top" in panels else ax_bottom,
             axs=(ax_top, ax_bottom),
             **plot_kwargs,
         )
 
-        panels = {"top": ax_top, "bottom": ax_bottom}
+        panel_axes = {"top": ax_top, "bottom": ax_bottom}
         for smin_col, smax_col, color, panel in spans:
-            shade(panels[panel], row, smin_col, smax_col, color)
+            shade(panel_axes[panel], row, smin_col, smax_col, color)
 
         ax_top.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_acoustic_we-{we}")
-        ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{we}_qs-{qualifying_steps}")
+        ax_bottom.set_gid(f"subj-{row.subject}_el-{row.electrode_idx}_perceptual_we-{we}_qs-{qs}")
 
-    ax_we1_top.text(0.02, 1.1, f"{row.subject} {row.electrode_idx}",
-                    ha="left", va="bottom", transform=ax_we1_top.transAxes)
-    ax_we2_top.text(0.02, 1.1, f"{row.subject} {row.electrode_idx}",
-                    ha="left", va="bottom", transform=ax_we2_top.transAxes)
+    if panels == ["top"]:
+        # just top. so bring xlabels up from the hidden bottoms
+        for ax_top, d in zip(tops, dummies):
+            ax_top.set_xlabel(d.get_xlabel())
+
+    # remove redundant ylabel from the right plot
+    tops[-1].set_ylabel(None)
+    bottoms[-1].set_ylabel(None)
+
+    # remove redundant xlabel from the rightmost plots
+    tops[-1].set_xlabel(None)
+    bottoms[-1].set_xlabel(None)
+
+    for d in dummies:
+        d.remove()
+
+    return f
 
 
 def elec_window_feats(elec, mask, phoneme_pair,
@@ -550,7 +669,7 @@ def fit_window(hga_df, keys=SITE_KEYS, parameter_bounds=None, require_both_folds
 
 
 def plot_step_timecourses(ax, row, epoch_data, epochs_dict, resampled_cmap,
-                          skip_steps=(1, 6)):
+                          linewidth=2, skip_steps=(1, 6)):
     """Mean +/- SE HGA timecourse per morph step for one site."""
     data_i = epoch_data[row.subject]
     md_i = epochs_dict[row.subject].metadata
@@ -563,7 +682,7 @@ def plot_step_timecourses(ax, row, epoch_data, epochs_dict, resampled_cmap,
         mean = d.mean(0)
         se = d.std(0) / np.sqrt(d.shape[0])
         color = resampled_cmap[resampled]
-        ax.plot(times_i, mean, color=color, lw=2)
+        ax.plot(times_i, mean, color=color, lw=linewidth)
         ax.fill_between(times_i, mean - se, mean + se, color=color, alpha=0.3)
 
 
@@ -593,7 +712,7 @@ def add_fit_inset(ax, site_df, fit, resampled_cmap, bounds=(0.6, 0.6, 0.35, 0.35
 
 
 def run_window_analysis(summary_df, epoch_data, epochs_dict, resampled_cmap, window_color,
-                        base_plot_fn=None, base_plot_kwargs=None, n_plot=10,
+                        base_plot_kwargs=None, n_plot=10,
                         keys=SITE_KEYS, parameter_bounds=None, **fit_kwargs):
     """
     Full graded-vs-categorical pipeline for one analysis window (e.g. early or late).
