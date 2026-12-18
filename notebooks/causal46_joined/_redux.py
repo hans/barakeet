@@ -1,5 +1,5 @@
 import itertools
-from typing import Optional
+from typing import Optional, Any
 import warnings
 
 import matplotlib.pyplot as plt
@@ -1066,10 +1066,14 @@ def plot_fit_demo_example_site(ax, site_df, fit, winner, class_colors, resampled
     other dashed in `loser_color`.
     """
     steps = np.arange(1, 7)
-    xs = np.linspace(1, 6, 200)
+    xs: np.ndarray[tuple[Any, ...], np.dtype[np.float64]] = np.linspace(1, 6, 200)
     sns.boxplot(x="resampled", y="hga_norm", data=site_df, order=steps,
                 hue="resampled", palette=resampled_cmap, legend=False, fill=False,
                 showfliers=False, linewidth=0.8, ax=ax)
+    # overlay median markers
+    sns.pointplot(data=site_df, x="resampled", y="hga_norm", order=steps,
+                  errorbar=None, color=class_colors[winner],
+                  markers="o", markersize=2.5, linestyles="", ax=ax)
     curves = {
         "categorical": sigmoid_model_2p(xs, fit["sigmoid_x0"], fit["sigmoid_k"]),
         "graded": linear_model_2p(xs, fit["linear_x0"], fit["linear_slope"]),
@@ -1077,8 +1081,8 @@ def plot_fit_demo_example_site(ax, site_df, fit, winner, class_colors, resampled
     for label, y in curves.items():
         if label == winner:
             ax.plot(xs - 1, y, color=class_colors[label], lw=1.5, zorder=10)
-        else:
-            ax.plot(xs - 1, y, color=loser_color, ls="--", lw=1, zorder=9)
+        # else:
+        #     ax.plot(xs - 1, y, color=loser_color, ls="--", lw=1, zorder=9)
     ax.set_xticks(steps - 1, steps)
     ax.set_yticks([])
     ax.set_xlabel(None)
