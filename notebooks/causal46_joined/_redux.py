@@ -1057,13 +1057,16 @@ def cluster_transfer_trajectories(transfer_df, direction, n_clusters, plot_tg_fn
 # Fit-demo figure (late acoustic categorical vs graded)
 # ----------------------------------------------------------------------------
 def plot_fit_demo_example_site(ax, site_df, fit, winner, class_colors, resampled_cmap,
-                               loser_color="0.5"):
+                               loser_color="0.5", ghost_ks=None, ghost_alpha=0.35):
     """Boxplot of one site's normalized HGA per step with sigmoid + linear fits.
 
     `site_df` has `resampled` and `hga_norm` (one norm fold); `fit` is that site's
     fit row (sigmoid_x0/k, linear_x0/slope). The `winner` model ("categorical" ->
     sigmoid, "graded" -> linear) is drawn solid in `class_colors[winner]`, the
     other dashed in `loser_color`.
+
+    `ghost_ks` maps k -> color: light reference sigmoids at the site's fitted x0,
+    showing what the same transition would look like at other steepnesses.
     """
     steps = np.arange(1, 7)
     xs: np.ndarray[tuple[Any, ...], np.dtype[np.float64]] = np.linspace(1, 6, 200)
@@ -1078,6 +1081,9 @@ def plot_fit_demo_example_site(ax, site_df, fit, winner, class_colors, resampled
         "categorical": sigmoid_model_2p(xs, fit["sigmoid_x0"], fit["sigmoid_k"]),
         "graded": linear_model_2p(xs, fit["linear_x0"], fit["linear_slope"]),
     }
+    for k, color in (ghost_ks or {}).items():
+        ax.plot(xs - 1, sigmoid_model_2p(xs, fit["sigmoid_x0"], k), color=color,
+                alpha=ghost_alpha, lw=1, zorder=8)
     for label, y in curves.items():
         if label == winner:
             ax.plot(xs - 1, y, color=class_colors[label], lw=1.5, zorder=10)
